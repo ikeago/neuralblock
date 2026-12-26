@@ -129,8 +129,7 @@ pub fn take_args(args: &[String]) -> Result<(Vec<String>, AccessConfig), String>
                 continue;
             }
             "--audit-every" => {
-                cfg.audit_every =
-                    Some(value()?.parse().map_err(|_| "--audit-every takes a number".to_string())?)
+                cfg.audit_every = Some(value()?.parse().map_err(|_| "--audit-every takes a number".to_string())?)
             }
             _ => {
                 rest.push(args[i].clone());
