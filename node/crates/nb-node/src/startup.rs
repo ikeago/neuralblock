@@ -240,15 +240,21 @@ impl Node {
     }
 }
 
-/// Writes the state file when the tip is a checkpoint height: a temporary file that is synced, then renamed over the
+/// Writes a checkpoint or an opt-in full-node tip on shutdown. Startup calls this only at checkpoints.
+/// A temporary file is synced, then renamed over the
 /// old one, so a crash leaves either the old file or the new one. A failure is ignored: the next start replays more
 /// blocks.
 pub(crate) fn write_state(dir: &Path, state: &ChainState) {
-    if !state.at_checkpoint() {
+    let snapshot = if state.at_checkpoint() {
+        state.snapshot()
+    } else if state.params.ledger.is_none() && std::env::var("NB_SAVE_TIP_ON_STOP").as_deref() == Ok("1") {
+        state.snapshot_tip()
+    } else {
         return;
-    }
-    if let Ok(snap) = state.snapshot() {
-        write_snapshot_file(dir, &snap, snapshot_order());
+    };
+    match snapshot {
+        Ok(snap) => write_snapshot_file(dir, &snap, snapshot_order()),
+        Err(err) => eprintln!("nb-node: cannot snapshot tip: {err}"),
     }
 }
 
@@ -361,14 +367,7 @@ pub(crate) fn save_on_stop(node: &Node) {
         let anchors: Vec<std::net::SocketAddr> = node.peers.outbound().into_iter().map(|(addr, _)| addr).collect();
         node.address_book().save_anchors(&anchors);
         let inner = node.lock_inner();
-        if std::env::var("NB_SAVE_TIP_ON_STOP").as_deref() == Ok("1") && !node.is_ledger() {
-            match inner.state.snapshot_tip() {
-                Ok(snap) => write_snapshot_file(inner.store.dir(), &snap, snapshot_order()),
-                Err(err) => eprintln!("nb-node: cannot snapshot tip: {err}"),
-            }
-        } else {
-            write_state(inner.store.dir(), &inner.state);
-        }
+        write_state(inner.store.dir(), &inner.state);
         std::process::exit(0);
     });
 }
