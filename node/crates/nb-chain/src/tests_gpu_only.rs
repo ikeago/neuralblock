@@ -126,10 +126,7 @@ fn gpu_only_defers_a_check_when_out_then_a_retest_switches_back() {
     dev.set_up(false);
     let before = dev.calls_while_down.load(Ordering::SeqCst);
     let r = chain.params.verify_block(true, false, &b, &parent, h + 1, &st_p, &st_pp);
-    assert!(
-        matches!(r, Err(ProofError::Unavailable(_))),
-        "gpu-only: an out-of-service device defers the check, got {r:?}"
-    );
+    assert!(matches!(r, Err(ProofError::Unavailable(_))), "gpu-only: an out-of-service device defers the check");
     assert!(dev.retests.load(Ordering::SeqCst) >= 1, "the check asked the device to re-test");
     assert_eq!(
         dev.calls_while_down.load(Ordering::SeqCst),
@@ -139,7 +136,7 @@ fn gpu_only_defers_a_check_when_out_then_a_retest_switches_back() {
 
     // The retest returned the device to service (set by request_retest): the same check now passes.
     let r2 = chain.params.verify_block(true, false, &b, &parent, h + 1, &st_p, &st_pp);
-    assert!(r2.is_ok(), "after the retest the check passes on the device again, got {r2:?}");
+    assert!(r2.is_ok(), "after the retest the check passes on the device again");
 }
 
 // Critical: gpu-only must never block a replay (reorg, start, checkpoint). A replay is `check == false`, and it must
@@ -152,11 +149,8 @@ fn gpu_only_does_not_block_a_replay() {
     let parent = chain.tip().header;
     dev.set_up(false);
     let r = chain.params.verify_block(false, false, &b, &parent, h + 1, &st_p, &st_pp);
-    assert!(
-        !matches!(r, Err(ProofError::Unavailable(_))),
-        "a replay (check=false) is never deferred by gpu-only, got {r:?}"
-    );
-    assert!(r.is_ok(), "the replay completes, got {r:?}");
+    assert!(!matches!(r, Err(ProofError::Unavailable(_))), "a replay (check=false) is never deferred by gpu-only");
+    assert!(r.is_ok(), "the replay completes");
 }
 
 // Regression / gaming: without gpu-only an out-of-service device still falls back to the CPU reference and the block
@@ -170,6 +164,6 @@ fn without_gpu_only_an_out_device_falls_back_to_cpu() {
     let parent = chain.tip().header;
     dev.set_up(false);
     let r = chain.params.verify_block(true, false, &b, &parent, h + 1, &st_p, &st_pp);
-    assert!(!matches!(r, Err(ProofError::Unavailable(_))), "no gpu-only: not deferred, got {r:?}");
-    assert!(r.is_ok(), "the CPU reference checks the block, got {r:?}");
+    assert!(!matches!(r, Err(ProofError::Unavailable(_))), "no gpu-only: not deferred");
+    assert!(r.is_ok(), "the CPU reference checks the block");
 }
