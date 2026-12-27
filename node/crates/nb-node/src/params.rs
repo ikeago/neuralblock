@@ -240,7 +240,9 @@ const PROFILES_P24: [&str; 8] = [
 ];
 
 /// Protocol number of the `version` message. A node of another protocol does not connect.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// Bumped 2 -> 3 (2026-12-27, user): v3 nodes/seeders peer only with v3, isolating the upgraded
+/// network from pre-upgrade (v2) peers at the handshake (p2p.rs rejects a mismatched protocol).
+pub const PROTOCOL_VERSION: u32 = 3;
 /// Maximum simultaneous peer sessions, inbound and outbound together. Local policy: 10 are kept for the node's own
 /// outbound connections (8 full-relay, 2 block-only), the rest take inbound peers.
 pub const MAX_PEERS: usize = 40;
