@@ -357,8 +357,10 @@ impl Network {
     pub fn default_seeds(self) -> &'static [&'static str] {
         match self {
             Network::Mainnet => &[
-                "seed1.neuralblockco.fun:7350",
-                "seed2.neuralblockco.fun:7350",
+                // seed1/seed2 are Railway-hosted relay seeders (nb-seeder --relay-listen); Railway's TCP proxy
+                // assigns these ports, so they are not 7350. node/node2 are full nodes reachable on 7350.
+                "seed1.neuralblockco.fun:32704",
+                "seed2.neuralblockco.fun:49343",
                 "node.neuralblockco.fun:7350",
                 "node2.neuralblockco.fun:7350",
             ],
