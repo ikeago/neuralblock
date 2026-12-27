@@ -309,13 +309,14 @@ impl ChainParams {
     pub fn verify_block(
         &self,
         check: bool,
+        resident_ok: bool,
         block: &Block,
         parent: &Header,
         height: u32,
         st_p: &BlockState,
         st_pp: &BlockState,
     ) -> Result<(BlockState, Work), ProofError> {
-        let run = |p: &ChainParams| p.verify_block_on(check, block, parent, height, st_p, st_pp);
+        let run = |p: &ChainParams| p.verify_block_on(check, resident_ok, block, parent, height, st_p, st_pp);
         let Some(device) = self.device() else {
             return run(self);
         };
@@ -498,6 +499,7 @@ impl ChainParams {
     fn verify_block_on(
         &self,
         check: bool,
+        resident_ok: bool,
         block: &Block,
         parent: &Header,
         height: u32,
@@ -522,7 +524,10 @@ impl ChainParams {
         let sum = if keyed.is_empty() {
             GradSum::new(st_pp.model.profile())
         } else {
-            self.sum_shares(check, check.then_some(parent.parent), &keyed, st_pp, height - 1)?
+            // Resident running sums are reconciled from the tip's round; a side block (resident_ok=false) lists a
+            // different set and would make the reconcile subtract shares the resident sum never held — out of bounds
+            // on the device. So a side block always takes the full-replay path (`round = None`). (2026-12-27)
+            self.sum_shares(check, (check && resident_ok).then_some(parent.parent), &keyed, st_pp, height - 1)?
         };
 
         // M(B) = M_next(P), computed when P was validated.

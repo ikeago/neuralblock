@@ -314,7 +314,7 @@ impl Node {
                             return Verdict::False;
                         }
                         let Some(parent) = parent else { return Verdict::Unknown };
-                        match params.verify_block(true, &b, &parent, height, st_p, st_pp) {
+                        match params.verify_block(true, false, &b, &parent, height, st_p, st_pp) {
                             Err(ProofError::Unavailable(_)) => Verdict::Unknown,
                             Err(_) => Verdict::Holds,
                             Ok(_) => Verdict::False,
