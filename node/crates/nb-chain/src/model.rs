@@ -306,6 +306,7 @@ impl ChainParams {
     /// device is faulty: it is reported (`Evaluator::report_mismatch`, which takes it out of service) and the block is
     /// checked again on the reference engine (a replay that only a faulty device causes, never a block). A device out
     /// of service is not asked at all: every result then comes from the reference engine and is final.
+    #[allow(clippy::too_many_arguments)]
     pub fn verify_block(
         &self,
         check: bool,
@@ -496,6 +497,7 @@ impl ChainParams {
     }
 
     /// `verify_block` on this parameter set's evaluator, without the confirmation of a refusal.
+    #[allow(clippy::too_many_arguments)]
     fn verify_block_on(
         &self,
         check: bool,

@@ -246,7 +246,7 @@ fn resident_ok_false_bypasses_the_resident_sum_and_stays_exact() {
     let height = res.height();
     let st_p = res.tip_state();
     let st_pp = res.state_at(height - 1).expect("grandparent state");
-    let parent = res.tip().header.clone();
+    let parent = res.tip().header;
 
     // The side-block path: resident_ok = false. Must take the full replay, never the resident sum.
     spy.listed.store(false, Ordering::SeqCst);
@@ -309,7 +309,7 @@ fn side_block_spam_cannot_stall_or_corrupt_the_resident_sum() {
     let height = res.height();
     let st_p = res.tip_state();
     let st_pp = res.state_at(height - 1).expect("grandparent state");
-    let parent = res.tip().header.clone();
+    let parent = res.tip().header;
 
     // Many side-block verifications in a row, all on the full-replay path.
     for _ in 0..16 {
