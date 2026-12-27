@@ -193,7 +193,9 @@ pub fn evaluator(cfg: &AccessConfig) -> Result<Option<Arc<dyn nb_pow::neuralhash
         eprintln!("GPU {index}: testing it against the reference implementation before use (a minute or two)...");
     }
     let audit_every = cfg.audit_every.unwrap_or(AUDIT_EVERY_DEFAULT);
-    let ev = nb_pow::cuda::GpuEvaluator::new(&device, None, 8, 512 << 20, audit_every, cfg.self_test)?;
+    // VRAM reserve raised 512 -> 1536 MiB: headroom for the i64 step buffer and allocation spikes during replay, so
+    // the device does not hit cudaMalloc OOM under memory pressure. (external report, 2026-12-27)
+    let ev = nb_pow::cuda::GpuEvaluator::new(&device, None, 8, 1536 << 20, audit_every, cfg.self_test)?;
     eprintln!("replay of listed shares on {}", ev.name());
     // The round's running sums stay on the device while it has room, else on the host around the same device (a miner
     // sharing the card leaves no room): either way a block's list is summed while its round runs.
