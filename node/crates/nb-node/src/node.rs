@@ -618,6 +618,18 @@ impl Node {
         self.lock_inner().state.tip_id()
     }
 
+    /// Brings the replay device's next self-test forward ("switch to GPU now", the `gpuretest` RPC): a device out of
+    /// service re-tests at once instead of waiting out `RETEST_EVERY`. Returns whether a device evaluator was present.
+    pub fn request_gpu_retest(&self) -> bool {
+        match self.network.chain.evaluator.as_ref() {
+            Some(ev) => {
+                ev.request_retest();
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn header_at(&self, height: u32) -> Option<Header> {
         let inner = self.lock_inner();
         if height > inner.state.height() {

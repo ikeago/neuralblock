@@ -51,6 +51,7 @@ pub fn regtest_params(genesis_time: u64) -> ChainParams {
         max_delta_bytes: 64 << 20,
         min_shares_from: None,
         evaluator: None,
+        gpu_only: false,
         ledger: None,
         profile_base: base,
         profiles_stacked: [PROFILE_R_STACK, PROFILE_R_STACK_L2, PROFILE_R_STACK_L4]

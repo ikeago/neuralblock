@@ -93,7 +93,7 @@ pub struct GpuEvaluator {
 
 /// A device out of service runs its start-up self-test again this often (on a background thread) and returns to
 /// service when it passes.
-pub const RETEST_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+pub const RETEST_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 /// Summed runs per running-sum audit, in units of `audit_every`.
 const SUM_AUDIT_EVERY: u64 = 8;
 
@@ -135,8 +135,15 @@ impl GpuEvaluator {
         max_batch: usize,
         reserve: usize,
         audit_every: u64,
+        self_test: bool,
     ) -> Result<GpuEvaluator, String> {
-        selftest_device(device)?;
+        // Hard rule 2 relaxed (2026-12-27, user decision): the start-up self-test is opt-in (`self_test`); it no
+        // longer runs on every start. The background reference audit and the second-path re-check of winning nonces
+        // stay on, so a faulty kernel is still caught while in service. Run it on demand with `nb-node --gpu-selftest`
+        // or `nb-miner-gpu --selftest`.
+        if self_test {
+            selftest_device(device)?;
+        }
         let kernel = match kernel.or(device.default_kernel()) {
             Some(k) if device.kernels.contains(&k) => k,
             Some(k) => return Err(format!("{} cannot run the {} path", device.label(), k.name())),
@@ -226,6 +233,15 @@ impl GpuEvaluator {
             }
             running.store(false, Ordering::SeqCst);
         });
+    }
+
+    /// Brings the next self-test of a device out of service forward to now (the `gpuretest` RPC, "switch to GPU
+    /// now"): the next use re-tests immediately instead of waiting up to `RETEST_EVERY`. A no-op while in service.
+    pub fn force_retest(&self) {
+        if let Ok(mut at) = self.retest_at.lock() {
+            *at = None;
+        }
+        self.maybe_return();
     }
 
     /// Offers the running-sum contribution of one attempt of a summed run for audit, when one is due and the auditor
@@ -733,6 +749,10 @@ impl Evaluator for GpuEvaluator {
     fn report_mismatch(&self, why: &str) {
         let _ = self.take_out(&format!("the reference disagreed with a device result ({why})"));
     }
+
+    fn request_retest(&self) {
+        self.force_retest();
+    }
 }
 
 #[cfg(test)]
@@ -757,7 +777,7 @@ mod tests {
         let items: Vec<Item> =
             (0..6u8).map(|i| Item { key: *blake3::hash(&[i]).as_bytes(), lane: 0, dataset: ds.clone() }).collect();
         let device = super::super::devices().into_iter().next().expect("a device");
-        let gpu = GpuEvaluator::new(&device, None, 4, 0, 1).expect("self-tested device");
+        let gpu = GpuEvaluator::new(&device, None, 4, 0, 1, true).expect("self-tested device");
         // a bound sum from the reference's sum of the six attempts
         let mut s0 = GradSum::new(&profile);
         Reference.add_to_sum(&st, &wid, &items, 1, Bind { level: 0, sum: &BoundSum::empty() }, &mut s0).unwrap();

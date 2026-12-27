@@ -32,6 +32,8 @@ mod tests;
 #[cfg(test)]
 mod tests_edge;
 #[cfg(test)]
+mod tests_gpu_only;
+#[cfg(test)]
 mod tests_h2;
 #[cfg(test)]
 mod tests_ledger;

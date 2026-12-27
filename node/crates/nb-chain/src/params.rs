@@ -133,6 +133,10 @@ pub struct ChainParams {
     /// winning attempt with fetched bound-sum chunks and takes the model step from the coded update, checked against
     /// the commitments.
     pub ledger: Option<Arc<dyn crate::ledger::LedgerSource>>,
+    /// `--gpu-only` (the node rules, not a consensus value): when a device evaluator is out of service, a block check
+    /// returns `Unavailable` (retry when the GPU is back) instead of falling to the CPU reference engine. With the
+    /// 30 s device retest this bounds the wait; default false (the CPU reference stays the fallback).
+    pub gpu_only: bool,
     /// The genesis profile (S6, one lane).
     pub profile_base: Arc<Profile>,
     /// The stacked profile at 2^g lanes, `g = 0, 1, ...` (S24).

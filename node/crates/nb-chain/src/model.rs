@@ -317,6 +317,18 @@ impl ChainParams {
         st_p: &BlockState,
         st_pp: &BlockState,
     ) -> Result<(BlockState, Work), ProofError> {
+        // gpu-only (the node rules, not consensus): when a device is configured but out of service, a block check
+        // (`check`) waits for the GPU rather than grinding the whole list on the CPU reference engine — return
+        // `Unavailable` so the node defers the block and retries once the device is back (a 30 s retest at most), and
+        // nudge the retest now. Replays (`check` false) are unaffected: they must complete to sync or reorganise.
+        if check
+            && self.gpu_only
+            && let Some(ev) = self.evaluator.as_ref().filter(|e| !e.is_reference())
+            && !ev.in_service()
+        {
+            ev.request_retest();
+            return Err(ProofError::Unavailable("gpu-only: the device is out of service; retry when it is back"));
+        }
         let run = |p: &ChainParams| p.verify_block_on(check, resident_ok, block, parent, height, st_p, st_pp);
         let Some(device) = self.device() else {
             return run(self);

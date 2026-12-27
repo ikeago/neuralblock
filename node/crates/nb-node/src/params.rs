@@ -530,6 +530,7 @@ impl Network {
             min_shares_from: Some(MAINNET_MIN_SHARES_FROM),
             evaluator: None,
             ledger: None,
+            gpu_only: false,
             profile_base: Profile::parse(PROFILE_S6).expect("profile S6"),
             profiles_stacked: PROFILES_S24.iter().map(|t| Profile::parse(t).expect("profile S24")).collect(),
             data,

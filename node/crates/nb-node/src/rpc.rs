@@ -561,6 +561,11 @@ fn dispatch(node: &Node, request: &Value) -> Result<Value, RpcError> {
         "askmodel" => crate::rpc_model::askmodel(node, params),
         "getmodelstats" => crate::rpc_model::getmodelstats(node),
         "getreplaystats" => Ok(node.replay_stats()),
+        // Operator tool (the node rules, not consensus): bring the replay device's next self-test forward so a GPU
+        // out of service returns without waiting out RETEST_EVERY. "switch to GPU now".
+        "gpuretest" => Ok(Value::String(
+            if node.request_gpu_retest() { "retest requested" } else { "no device evaluator configured" }.into(),
+        )),
         // Chain operator tools (Bitcoin Core's; the node rules): this node's view only, never a consensus rule.
         "invalidateblock" => {
             let id = block_hash(params)?;
