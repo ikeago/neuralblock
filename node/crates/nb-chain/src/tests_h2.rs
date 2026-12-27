@@ -341,3 +341,32 @@ fn side_block_spam_cannot_stall_or_corrupt_the_resident_sum() {
         "the resident sum was not corrupted by the side-block spam"
     );
 }
+
+// Save-on-shutdown (2026-12-27): a snapshot taken at a non-checkpoint tip must load back at the tip, so the next
+// start replays nothing. regtest's checkpoint_every is 12, so a tip at height 5 is not a checkpoint; snapshot_tip
+// still captures it, and read_snapshot restores a state whose height is the tip (open_state would then re-check 0
+// blocks).
+#[test]
+fn snapshot_tip_round_trips_at_a_non_checkpoint_height() {
+    let mut chain = demo::regtest_state(demo::regtest_params_no_growth(T0));
+    chain.verify_pow = true;
+    let mut cands: Vec<ShareRecord> = Vec::new();
+    for _ in 0..5 {
+        let all = chain.valid_shares(cands.clone());
+        let (b, extra) = demo::mine(&chain, 0, vec![], all, 600, 4);
+        chain.connect_block(&b).expect("connect");
+        cands = extra;
+    }
+    assert!(!chain.at_checkpoint(), "height {} must not be a checkpoint (checkpoint_every 12)", chain.height());
+    let tip_h = chain.height();
+    let tip_id = chain.tip_id();
+    let snap = chain.snapshot_tip().expect("a snapshot at a non-checkpoint tip");
+    assert_eq!(snap.height(), tip_h, "the snapshot names the tip height");
+    let mut buf = Vec::new();
+    snap.write(&mut buf).expect("serialize");
+    let blocks: Vec<Block> = (0..=tip_h).map(|h| chain.block_at(h).clone()).collect();
+    let loaded = ChainState::read_snapshot(demo::regtest_params_no_growth(T0), blocks, &mut &buf[..])
+        .expect("read the tip snapshot back");
+    assert_eq!(loaded.height(), tip_h, "the tip snapshot loads at the tip: the next start replays nothing");
+    assert_eq!(loaded.tip_id(), tip_id, "same tip id");
+}
