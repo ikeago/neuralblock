@@ -343,6 +343,9 @@ impl ChainParams {
         // The device left service during the run: part of the result may be its, part the reference's. The reference
         // engine decides alone.
         if !device.in_service() {
+            if let Some(e) = self.gpu_only_defer(check, &device) {
+                return Err(e);
+            }
             return on_reference();
         }
         let what = |w: &str| format!("block {} at height {height}: the device said \"{e}\"; {w}", hex(&block.id()));
@@ -352,6 +355,9 @@ impl ChainParams {
                 let (lane, key) = (block.header.lane as usize, block.header.attempt_key());
                 if self.device_refusal_holds(&device, st_p, height, lane, &key, &target, &what("its own attempt")) {
                     return Err(ProofError::BadPow);
+                }
+                if let Some(e) = self.gpu_only_defer(check, &device) {
+                    return Err(e);
                 }
                 on_reference()
             }
@@ -363,6 +369,9 @@ impl ChainParams {
                 let w = what("a listed share");
                 if self.device_refusal_holds(&device, st_pp, height - 1, rec.lane as usize, key, t, &w) {
                     return Err(ProofError::BadShare(rec));
+                }
+                if let Some(e) = self.gpu_only_defer(check, &device) {
+                    return Err(e);
                 }
                 on_reference()
             }
@@ -379,12 +388,27 @@ impl ChainParams {
                         let why = what("the device's two kernel paths disagree");
                         eprintln!("nb-chain: {why}");
                         device.report_mismatch(&why);
+                        if let Some(e) = self.gpu_only_defer(check, &device) {
+                            return Err(e);
+                        }
                         on_reference()
                     }
                     Err(other) => Err(other),
                 }
             }
         }
+    }
+
+    /// Under `--gpu-only`, a block check must never grind the whole share list on the CPU reference engine: when the
+    /// device faults or leaves service mid-check, defer (retry on the GPU after the 30 s retest) instead of falling to
+    /// the reference. Returns the deferral error when it applies, else `None` (replays, and non-gpu-only nodes, run the
+    /// reference tiebreaker as before). Without this, a mid-check device fault dropped the whole list onto the CPU
+    /// (~16-26 min at S6), stalling the tip until a manual/periodic gpuretest recovered the device. (2026-12-27, user)
+    fn gpu_only_defer(&self, check: bool, device: &Arc<dyn Evaluator>) -> Option<ProofError> {
+        (check && self.gpu_only).then(|| {
+            device.request_retest();
+            ProofError::Unavailable("gpu-only: the device faulted during the check; retry when it is back")
+        })
     }
 
     /// The configured device evaluator when it is in service (a full node's replay device), else `None`: the reference,
