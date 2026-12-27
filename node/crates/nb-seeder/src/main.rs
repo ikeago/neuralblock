@@ -15,6 +15,7 @@
 //! DNS setup: delegate the zone to this host, e.g. `seed1.example.org. NS ns1.example.org.` and
 //! `ns1.example.org. A <this host's IPv4>`. Nodes then use `seed1.example.org:7350` as a seed.
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use nb_node::params::{Network, PROTOCOL_VERSION};
@@ -25,7 +26,7 @@ use nb_seeder::{Config, Seeder};
 fn usage() -> ! {
     eprintln!(
         "usage: nb-seeder [--testnet|--regtest] --zone NAME --ns NAME [--mbox NAME] [--pin HOST:PORT]... \
-         [--seed HOST:PORT]... [--listen ADDR] [--db FILE] [--threads N] [--ttl SECONDS]"
+         [--seed HOST:PORT]... [--listen ADDR] [--relay-listen ADDR] [--db FILE] [--threads N] [--ttl SECONDS]"
     );
     std::process::exit(2)
 }
@@ -37,6 +38,7 @@ fn main() {
     let (mut pinned, mut seeds) = (Vec::new(), Vec::new());
     let (mut listen, mut threads, mut ttl) = ("0.0.0.0:53".to_string(), 32usize, 60u32);
     let mut allow_local = false;
+    let mut relay_listen: Option<SocketAddr> = None;
     let mut i = 0;
     let value = |i: usize| args.get(i + 1).cloned().unwrap_or_else(|| usage());
     while i < args.len() {
@@ -53,6 +55,12 @@ fn main() {
             "--db" => db = Some(value(i)),
             "--threads" => threads = value(i).parse().unwrap_or_else(|_| usage()),
             "--ttl" => ttl = value(i).parse().unwrap_or_else(|_| usage()),
+            "--relay-listen" => {
+                relay_listen = Some(value(i).parse().unwrap_or_else(|_| {
+                    eprintln!("nb-seeder: --relay-listen takes an address such as 0.0.0.0:7350");
+                    std::process::exit(2)
+                }))
+            }
             "-h" | "--help" => usage(),
             other => {
                 eprintln!("nb-seeder: unknown option {other}");
@@ -79,6 +87,7 @@ fn main() {
         threads,
         allow_local,
         refresh: Duration::from_secs(5),
+        relay_listen,
     };
     let seeder = Seeder::new(cfg);
     match seeder.start() {
