@@ -627,6 +627,30 @@ fn a_stack_at_height_triggers_the_stack_event_there() {
 }
 
 #[test]
+fn recent_parent_pair_matches_cold_replay() {
+    let mut chain = state(false);
+    chain.params.checkpoint_every = 6;
+    let blocks = grow_chain(&mut chain, 6, 2);
+    let mut reference = state(false);
+    reference.params.checkpoint_every = 6;
+    for b in &blocks[..5] {
+        reference.connect_block(b).unwrap();
+    }
+    let kept = matches!(chain.states_at_plan(5).unwrap(), crate::state::StatesAt::Kept(_, _));
+    let (p, pp) = chain.states_at(5).unwrap();
+    assert_eq!(kept, std::env::var("NB_KEEP_GRANDPARENT").as_deref() == Ok("1"));
+    assert_eq!(p.model_root, reference.tip_state().model_root);
+    assert_eq!(pp.model_root, reference.state_at(4).unwrap().model_root);
+    assert_eq!(p.bind_next.root, reference.tip_state().bind_next.root);
+    assert!(chain.state_at(3).is_none());
+    let original = chain.chain_work();
+    chain.rewind_to(5).unwrap();
+    chain.connect_block(&blocks[5]).unwrap();
+    assert_eq!(chain.chain_work(), original);
+    assert_eq!(chain.tip_id(), blocks[5].id());
+}
+
+#[test]
 fn prepared_reorg_matches_full_replay_and_rejects_stale_seed() {
     let mut main = state(false);
     main.params.checkpoint_every = 2;
