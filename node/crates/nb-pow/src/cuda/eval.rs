@@ -125,6 +125,38 @@ fn bind_key(bind: &Bind) -> BindKey {
     BindKey { level: bind.level, addr: sum as *const BoundSum as usize, print: *h.finalize().as_bytes() }
 }
 
+// Reference attempts consume weights, never optimizer momentum. Drop obsolete
+// snapshots before allocating replacements. In low RAM mode only the in-flight
+// audit owns a snapshot; the next audit rebuilds it.
+fn audit_inputs(
+    inner: &mut Inner,
+    state: &State,
+    weights_id: &[u8; 32],
+    bind: &Bind,
+    key: BindKey,
+) -> (Arc<State>, Arc<BoundSum>) {
+    if inner.audit_state.as_ref().is_none_or(|(id, _)| id != weights_id) {
+        inner.audit_state = None;
+        inner.audit_state = Some((*weights_id, Arc::new(state.weights_only())));
+    }
+    let st = inner.audit_state.as_ref().expect("audit state").1.clone();
+    let bs = if bind.level == 0 {
+        inner.audit_bind = None;
+        Arc::new(BoundSum::empty())
+    } else {
+        if inner.audit_bind.as_ref().is_none_or(|(k, _)| *k != key) {
+            inner.audit_bind = None;
+            inner.audit_bind = Some((key, Arc::new(bind.sum.clone())));
+        }
+        inner.audit_bind.as_ref().expect("audit bind").1.clone()
+    };
+    if std::env::var_os("NB_LOW_RAM").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        inner.audit_state = None;
+        inner.audit_bind = None;
+    }
+    (st, bs)
+}
+
 impl GpuEvaluator {
     /// Self-tests every kernel path of `device` and returns the evaluator replaying on `kernel` (or the device's
     /// default path), with batches of at most `max_batch` attempts, `reserve` bytes of device memory left
@@ -254,18 +286,7 @@ impl GpuEvaluator {
             None => return Ok(()), // the model changed: no sample this time
         }
         let device = ws.sum_read()?.fingerprint();
-        if inner.audit_state.as_ref().is_none_or(|(id, _)| id != weights_id) {
-            inner.audit_state = Some((*weights_id, Arc::new(state.clone())));
-        }
-        let st = inner.audit_state.as_ref().expect("audit state").1.clone();
-        let bs = if bind.level == 0 {
-            Arc::new(BoundSum::empty())
-        } else {
-            if inner.audit_bind.as_ref().is_none_or(|(k, _)| *k != key) {
-                inner.audit_bind = Some((key, Arc::new(bind.sum.clone())));
-            }
-            inner.audit_bind.as_ref().expect("audit bind").1.clone()
-        };
+        let (st, bs) = audit_inputs(inner, state, weights_id, bind, key);
         let (ds, k, lane, level) = (item.dataset.clone(), item.key, item.lane, bind.level);
         self.auditor.offer_check(move || {
             let a = st.attempt_bound_fast(&ds, &k, lane, level, &bs);
@@ -376,18 +397,7 @@ impl GpuEvaluator {
         if !self.evaluated.fetch_add(1, Ordering::Relaxed).is_multiple_of(self.audit_every) || !self.auditor.is_idle() {
             return;
         }
-        if inner.audit_state.as_ref().is_none_or(|(id, _)| id != weights_id) {
-            inner.audit_state = Some((*weights_id, Arc::new(state.clone())));
-        }
-        let st = inner.audit_state.as_ref().expect("audit state").1.clone();
-        let bs = if bind.level == 0 {
-            Arc::new(BoundSum::empty())
-        } else {
-            if inner.audit_bind.as_ref().is_none_or(|(k, _)| *k != key) {
-                inner.audit_bind = Some((key, Arc::new(bind.sum.clone())));
-            }
-            inner.audit_bind.as_ref().expect("audit bind").1.clone()
-        };
+        let (st, bs) = audit_inputs(inner, state, weights_id, bind, key);
         let (ds, k, lane, level) = (item.dataset.clone(), item.key, item.lane, bind.level);
         self.auditor.offer_check(move || {
             let r = st.attempt_bound_fast(&ds, &k, lane, level, &bs);

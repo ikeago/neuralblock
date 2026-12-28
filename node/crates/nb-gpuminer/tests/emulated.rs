@@ -40,7 +40,7 @@ fn blocks_from_the_device_are_accepted_rechecked_and_audited() {
     network.p2p_port = 0;
     network.work_port = 0;
     network.rpc_port = 0;
-    let node = Node::open(NodeConfig { network, data_dir: dir.clone(), verify_pow: true }).expect("node");
+    let node = Node::open(NodeConfig { network, data_dir: dir.clone(), verify_pow: true, ledger: false }).expect("node");
     let live = Live::new();
     let log = Arc::new(Log::new(live.clone(), ColorMode::Never));
     node.set_miner_lock(demo::MINER_LOCK);
