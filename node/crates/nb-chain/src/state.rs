@@ -8,10 +8,12 @@
 //! use `connect_verified`. `ChainState` is a single-owner value without locking. Everything is deterministic: ordered
 //! maps only, no clock (the current time is a parameter), no floating point.
 //!
-//! Memory: a model state is large (about 1.2 GB at S6), so only the states of the tip and its parent are kept, plus
+//! Memory: a model state is large (about 1.2 GB at S6), so by default we keep the tip and its parent, plus
 //! checkpoints at the last two heights divisible by `CHECKPOINT_EVERY`, each with its parent's state. A
 //! reorganisation (at most `MAX_DEEP_REORG` blocks) or a disconnect replays from the newest checkpoint at or below the new
 //! tip (two cover any 12-block reorganisation), or from the genesis state.
+//! Set NB_KEEP_GRANDPARENT=1 to keep one more recent state in memory after a new block connects.
+//! This lets a competing child reuse its parent and grandparent. Checkpoint files are unchanged.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -745,7 +747,8 @@ impl ChainState {
             }
         }
         self.states.push_back(st);
-        while self.states.len() > 2 {
+        let keep = if std::env::var("NB_KEEP_GRANDPARENT").as_deref() == Ok("1") { 3 } else { 2 };
+        while self.states.len() > keep {
             self.states.pop_front();
         }
     }
