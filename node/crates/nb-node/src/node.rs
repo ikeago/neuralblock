@@ -580,7 +580,7 @@ impl Node {
     /// `MIN_PEER_BUDGET` (it binds only on regtest, whose `SHARE_RATIO` of 4 would allow 10 attempts per window).
     pub fn peer_budget(&self) -> NonZeroU32 {
         self.pow_budget.unwrap_or_else(|| {
-            let n = self.network.chain.peer_attempt_budget(self.tip_state().stacked);
+            let n = self.network.chain.peer_attempt_budget(self.tip_state().stacked, self.height());
             let n = n.max(crate::budget::MIN_PEER_BUDGET).min(u32::MAX as u64) as u32;
             NonZeroU32::new(n).unwrap_or(NonZeroU32::MIN)
         })
@@ -616,6 +616,18 @@ impl Node {
 
     pub fn tip_id(&self) -> [u8; 32] {
         self.lock_inner().state.tip_id()
+    }
+
+    /// Brings the replay device's next self-test forward ("switch to GPU now", the `gpuretest` RPC): a device out of
+    /// service re-tests at once instead of waiting out `RETEST_EVERY`. Returns whether a device evaluator was present.
+    pub fn request_gpu_retest(&self) -> bool {
+        match self.network.chain.evaluator.as_ref() {
+            Some(ev) => {
+                ev.request_retest();
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn header_at(&self, height: u32) -> Option<Header> {
@@ -928,7 +940,7 @@ impl Node {
         let (height, parent, states) = {
             let inner = self.lock_inner();
             self.check_header_cheap(&inner, &block.header, &parent, parent_height, &st_p, now())?;
-            if block.shares.len() > inner.state.params.max_listed(st_p.stacked) {
+            if block.shares.len() > inner.state.params.max_listed(st_p.stacked, parent_height + 1) {
                 return Err(NodeError::BadProof("too many share records".into()));
             }
             if !block.body_ok() {
@@ -975,29 +987,38 @@ impl Node {
         }
         let checked_at = std::time::Instant::now();
         trace_rss(&format!("block {} at height {height}: states ready, check starts", short(&id)));
-        let (st, work) =
-            self.network.chain.verify_block(self.verify_pow, &block, &parent, height, &states.0, &states.1).map_err(
-                |e| {
-                    // A ledger node that could not fetch what the check needs knows nothing about the block yet.
-                    if let nb_chain::ProofError::Unavailable(why) = e {
-                        return NodeError::Connect(format!("not checked yet: {why}"));
+        let (st, work) = self
+            .network
+            .chain
+            .verify_block(
+                self.verify_pow,
+                block.header.parent == self.tip_id(),
+                &block,
+                &parent,
+                height,
+                &states.0,
+                &states.1,
+            )
+            .map_err(|e| {
+                // A ledger node that could not fetch what the check needs knows nothing about the block yet.
+                if let nb_chain::ProofError::Unavailable(why) = e {
+                    return NodeError::Connect(format!("not checked yet: {why}"));
+                }
+                // Fail-closed: the block is invalid here, and evidence goes to every peer ahead of other messages.
+                if let Some(ev) = crate::evidence::Evidence::of_failure(&block, &e) {
+                    // Kept across restarts too (`invalid.dat`): `reject_block` below finds the id already marked.
+                    if self.evidence.lock().expect("evidence lock").invalid.insert(id) {
+                        crate::fraud::append_invalid(&self.data_dir, &id);
                     }
-                    // Fail-closed: the block is invalid here, and evidence goes to every peer ahead of other messages.
-                    if let Some(ev) = crate::evidence::Evidence::of_failure(&block, &e) {
-                        // Kept across restarts too (`invalid.dat`): `reject_block` below finds the id already marked.
-                        if self.evidence.lock().expect("evidence lock").invalid.insert(id) {
-                            crate::fraud::append_invalid(&self.data_dir, &id);
-                        }
-                        self.handle_evidence(ev, None);
-                        // A failing winning attempt: keep the bundle that lets any node check it (kind 5).
-                        if matches!(e, nb_chain::ProofError::BadPow) {
-                            self.keep_fraud(&block, height, states.0.clone());
-                            self.handle_evidence(crate::evidence::Evidence::Fraud { block: id }, None);
-                        }
+                    self.handle_evidence(ev, None);
+                    // A failing winning attempt: keep the bundle that lets any node check it (kind 5).
+                    if matches!(e, nb_chain::ProofError::BadPow) {
+                        self.keep_fraud(&block, height, states.0.clone());
+                        self.handle_evidence(crate::evidence::Evidence::Fraud { block: id }, None);
                     }
-                    NodeError::BadProof(e.to_string())
-                },
-            )?;
+                }
+                NodeError::BadProof(e.to_string())
+            })?;
         // The check's gradient sum, model copy and bound sum are freed: their pages go back to the system.
         crate::mem::trim();
         trace_rss(&format!("block {} at height {height}: checked", short(&id)));
@@ -1128,7 +1149,7 @@ impl Node {
             let height = fork + 1 + i as u32;
             let st = match &known[i] {
                 Some(st) => st.clone(),
-                None => match self.network.chain.verify_block(self.verify_pow, b, &parent, height, &p, &pp) {
+                None => match self.network.chain.verify_block(self.verify_pow, false, b, &parent, height, &p, &pp) {
                     Ok((st, _)) => {
                         let st = Arc::new(st);
                         self.lock_inner().side_models.insert(b.id(), st.clone());

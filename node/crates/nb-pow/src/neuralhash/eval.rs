@@ -98,6 +98,10 @@ pub trait Evaluator: Send + Sync {
     /// returns an error and the caller uses the reference). `why` is for the log.
     fn report_mismatch(&self, _why: &str) {}
 
+    /// Brings a device out of service forward to a self-test now ("switch to GPU", the node's `gpuretest` RPC), so it
+    /// returns to service without waiting out `RETEST_EVERY`. Default: no-op (the reference and non-device backends).
+    fn request_retest(&self) {}
+
     /// Whether the backend has a second, independent implementation of the attempt (a device's other kernel path,
     /// tensor cores against dp4a) for `tickets_second` and `add_to_sum_second`.
     fn has_second_path(&self) -> bool {
@@ -329,6 +333,10 @@ impl Evaluator for HostFallback {
 
     fn report_mismatch(&self, why: &str) {
         self.device.report_mismatch(why)
+    }
+
+    fn request_retest(&self) {
+        self.device.request_retest()
     }
 
     fn has_second_path(&self) -> bool {

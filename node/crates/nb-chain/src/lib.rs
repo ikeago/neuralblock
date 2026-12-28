@@ -32,6 +32,8 @@ mod tests;
 #[cfg(test)]
 mod tests_edge;
 #[cfg(test)]
+mod tests_gpu_only;
+#[cfg(test)]
 mod tests_h2;
 #[cfg(test)]
 mod tests_ledger;
@@ -41,6 +43,8 @@ mod tests_min_shares;
 mod tests_regress_a;
 #[cfg(test)]
 mod tests_regress_b;
+#[cfg(test)]
+mod tests_share_ratio;
 #[cfg(test)]
 mod tests_tx;
 

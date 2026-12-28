@@ -252,6 +252,15 @@ pub(crate) fn write_state(dir: &Path, state: &ChainState) {
     }
 }
 
+/// Writes a snapshot at the current tip, checkpoint height or not (save-on-shutdown): the next start loads the tip
+/// directly and replays nothing. The write rotates the previous checkpoint-aligned snapshot to `state.prev.dat`, so
+/// if this tip snapshot ever fails to load the start falls back to it (at most one checkpoint interval of replay).
+pub(crate) fn write_state_tip(dir: &Path, state: &ChainState) {
+    if let Ok(snap) = state.snapshot_tip() {
+        write_snapshot_file(dir, &snap, snapshot_order());
+    }
+}
+
 /// Writes a taken snapshot (order number `order`, from `snapshot_order` when it was taken) as the state file. One write
 /// at a time; a snapshot taken before the last one written is dropped. The files rotate: the newest is `state.dat`, the
 /// one it replaces `state.prev.dat`, and `state.deep.dat` keeps one at least `MAX_DEEP_REORG` blocks below. Files at or
@@ -330,10 +339,11 @@ pub(crate) fn save_state(node: &Node, height: u32, always: bool) {
 #[cfg(unix)]
 static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// On Unix, a stop asked with SIGTERM or SIGINT ends the process once no block is being connected, after writing the
-/// state file when the tip is a checkpoint height. The handler only sets a flag; a thread reads it, takes the node
-/// lock, which keeps any later block out, and ends the process. The next start replays the blocks after the last
-/// checkpoint (fewer than 12).
+/// On Unix, a stop asked with SIGTERM or SIGINT ends the process once no block is being connected, after writing a
+/// snapshot at the current tip (checkpoint height or not, `write_state_tip`), so the next start loads the tip and
+/// replays nothing (2026-12-27). The handler only sets a flag; a thread reads it, takes the node lock, which keeps any
+/// later block out, and ends the process. A stop that cannot take the lock (a stuck check) or a SIGKILL skips the
+/// save, and the start then replays from the last periodic checkpoint as before.
 #[cfg(unix)]
 pub(crate) fn save_on_stop(node: &Node) {
     const SIGINT: i32 = 2;
@@ -359,7 +369,7 @@ pub(crate) fn save_on_stop(node: &Node) {
         let anchors: Vec<std::net::SocketAddr> = node.peers.outbound().into_iter().map(|(addr, _)| addr).collect();
         node.address_book().save_anchors(&anchors);
         let inner = node.lock_inner();
-        write_state(inner.store.dir(), &inner.state);
+        write_state_tip(inner.store.dir(), &inner.state);
         std::process::exit(0);
     });
 }
