@@ -786,9 +786,9 @@ mod tests {
             let port = format!(":{}", net.ports().0);
             for s in net.default_seeds() {
                 assert!(is_target(s), "the default seeds are HOST:PORT: {s}");
-                // v1.1.2 uses two TCP relays with assigned ports. Keep the ordinary
+                // Railway assigns each protocol 3 mainnet relay a TCP port. Keep the ordinary
                 // network port check for full nodes, other networks and older builds.
-                let host = s.rsplit_once(':').unwrap().0;
+                let (host, _) = s.rsplit_once(':').unwrap();
                 let expected = match (net, params::PROTOCOL_VERSION, host) {
                     (Network::Mainnet, 3, "seed1.neuralblockco.fun") => ":32704",
                     (Network::Mainnet, 3, "seed2.neuralblockco.fun") => ":49343",

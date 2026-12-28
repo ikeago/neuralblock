@@ -70,10 +70,9 @@ when its hash matches, and answers `askmodel`.
 
 ## Peers
 
-Check the defaults for the version you run. The [v1.1.2 release](https://github.com/neuralblockco/neuralblock/releases/tag/v1.1.2)
-uses protocol 3 and these mainnet endpoints.
+The v1.1.2 and v1.1.3 mainnet configurations use these TCP endpoints for protocol 3.
 
-| Role | Default TCP endpoints in v1.1.2 |
+| Role | Default TCP endpoints |
 |---|---|
 | Peer discovery | `seed1.neuralblockco.fun:32704`, `seed2.neuralblockco.fun:49343` |
 | Full nodes | `node.neuralblockco.fun:7350`, `node2.neuralblockco.fun:7350` |
