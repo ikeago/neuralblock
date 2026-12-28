@@ -306,16 +306,30 @@ impl ChainParams {
     /// device is faulty: it is reported (`Evaluator::report_mismatch`, which takes it out of service) and the block is
     /// checked again on the reference engine (a replay that only a faulty device causes, never a block). A device out
     /// of service is not asked at all: every result then comes from the reference engine and is final.
+    #[allow(clippy::too_many_arguments)]
     pub fn verify_block(
         &self,
         check: bool,
+        resident_ok: bool,
         block: &Block,
         parent: &Header,
         height: u32,
         st_p: &BlockState,
         st_pp: &BlockState,
     ) -> Result<(BlockState, Work), ProofError> {
-        let run = |p: &ChainParams| p.verify_block_on(check, block, parent, height, st_p, st_pp);
+        // gpu-only (the node rules, not consensus): when a device is configured but out of service, a block check
+        // (`check`) waits for the GPU rather than grinding the whole list on the CPU reference engine — return
+        // `Unavailable` so the node defers the block and retries once the device is back (a 30 s retest at most), and
+        // nudge the retest now. Replays (`check` false) are unaffected: they must complete to sync or reorganise.
+        if check
+            && self.gpu_only
+            && let Some(ev) = self.evaluator.as_ref().filter(|e| !e.is_reference())
+            && !ev.in_service()
+        {
+            ev.request_retest();
+            return Err(ProofError::Unavailable("gpu-only: the device is out of service; retry when it is back"));
+        }
+        let run = |p: &ChainParams| p.verify_block_on(check, resident_ok, block, parent, height, st_p, st_pp);
         let Some(device) = self.device() else {
             return run(self);
         };
@@ -329,6 +343,9 @@ impl ChainParams {
         // The device left service during the run: part of the result may be its, part the reference's. The reference
         // engine decides alone.
         if !device.in_service() {
+            if let Some(e) = self.gpu_only_defer(check, &device) {
+                return Err(e);
+            }
             return on_reference();
         }
         let what = |w: &str| format!("block {} at height {height}: the device said \"{e}\"; {w}", hex(&block.id()));
@@ -338,6 +355,9 @@ impl ChainParams {
                 let (lane, key) = (block.header.lane as usize, block.header.attempt_key());
                 if self.device_refusal_holds(&device, st_p, height, lane, &key, &target, &what("its own attempt")) {
                     return Err(ProofError::BadPow);
+                }
+                if let Some(e) = self.gpu_only_defer(check, &device) {
+                    return Err(e);
                 }
                 on_reference()
             }
@@ -349,6 +369,9 @@ impl ChainParams {
                 let w = what("a listed share");
                 if self.device_refusal_holds(&device, st_pp, height - 1, rec.lane as usize, key, t, &w) {
                     return Err(ProofError::BadShare(rec));
+                }
+                if let Some(e) = self.gpu_only_defer(check, &device) {
+                    return Err(e);
                 }
                 on_reference()
             }
@@ -365,12 +388,27 @@ impl ChainParams {
                         let why = what("the device's two kernel paths disagree");
                         eprintln!("nb-chain: {why}");
                         device.report_mismatch(&why);
+                        if let Some(e) = self.gpu_only_defer(check, &device) {
+                            return Err(e);
+                        }
                         on_reference()
                     }
                     Err(other) => Err(other),
                 }
             }
         }
+    }
+
+    /// Under `--gpu-only`, a block check must never grind the whole share list on the CPU reference engine: when the
+    /// device faults or leaves service mid-check, defer (retry on the GPU after the 30 s retest) instead of falling to
+    /// the reference. Returns the deferral error when it applies, else `None` (replays, and non-gpu-only nodes, run the
+    /// reference tiebreaker as before). Without this, a mid-check device fault dropped the whole list onto the CPU
+    /// (~16-26 min at S6), stalling the tip until a manual/periodic gpuretest recovered the device. (2026-12-27, user)
+    fn gpu_only_defer(&self, check: bool, device: &Arc<dyn Evaluator>) -> Option<ProofError> {
+        (check && self.gpu_only).then(|| {
+            device.request_retest();
+            ProofError::Unavailable("gpu-only: the device faulted during the check; retry when it is back")
+        })
     }
 
     /// The configured device evaluator when it is in service (a full node's replay device), else `None`: the reference,
@@ -495,9 +533,11 @@ impl ChainParams {
     }
 
     /// `verify_block` on this parameter set's evaluator, without the confirmation of a refusal.
+    #[allow(clippy::too_many_arguments)]
     fn verify_block_on(
         &self,
         check: bool,
+        resident_ok: bool,
         block: &Block,
         parent: &Header,
         height: u32,
@@ -522,7 +562,10 @@ impl ChainParams {
         let sum = if keyed.is_empty() {
             GradSum::new(st_pp.model.profile())
         } else {
-            self.sum_shares(check, check.then_some(parent.parent), &keyed, st_pp, height - 1)?
+            // Resident running sums are reconciled from the tip's round; a side block (resident_ok=false) lists a
+            // different set and would make the reconcile subtract shares the resident sum never held — out of bounds
+            // on the device. So a side block always takes the full-replay path (`round = None`). (2026-12-27)
+            self.sum_shares(check, (check && resident_ok).then_some(parent.parent), &keyed, st_pp, height - 1)?
         };
 
         // M(B) = M_next(P), computed when P was validated.
@@ -558,10 +601,15 @@ impl ChainParams {
         let kmin = if exempt.is_some() {
             0
         } else {
-            let ratio = self.share_ratio(st_pp.stacked);
+            let ratio = self.share_ratio(st_pp.stacked, height - 1);
             let full = ratio / if slow { SLOW_SHARE_DIV } else { MIN_SHARE_DIV };
             let k = (full as u128 * round_secs.clamp(0, spacing) as u128 / spacing as u128) as usize;
-            if late { k / 2 } else { k }
+            let k = if late { k / 2 } else { k };
+            // A scheduled SHARE_RATIO cut lowers MAX_LISTED at the activation block, while the round just below it
+            // (height - 1) still used the old, higher ratio for `full`. Cap the minimum at what the block may legally
+            // list (`max_listed`, the same bound the share-count check at block_shape uses), so the straddle block
+            // stays minable. Off the straddle this never binds: k_full = R/2 < 2R = MAX_LISTED.
+            k.min(self.max_listed(st_p.stacked, height))
         };
         MinShares { kmin, exempt, slow, late, round_secs }
     }
@@ -608,13 +656,13 @@ impl ChainParams {
             if st_p.event_applied {
                 return Err(ProofError::Shape("the two blocks of a growth event's activation list no share"));
             }
-            if shares.len() > self.max_listed(st_p.stacked) {
+            if shares.len() > self.max_listed(st_p.stacked, height) {
                 return Err(ProofError::Shape("too many share records"));
             }
             // Shares belong to the round of the parent: attempts on headers whose parent is `PP`, evaluated on
             // M(PP) bound to Σ*(PP), with the lane targets of children of PP.
             let pp_id = parent.parent;
-            let ratio = self.share_ratio(st_pp.stacked);
+            let ratio = self.share_ratio(st_pp.stacked, height - 1);
             let rflags = self.bind_flags(height - 1);
             for r in shares {
                 let l = r.lane as usize;
@@ -1021,7 +1069,7 @@ impl ChainParams {
     ) -> Result<Vec<u8>, ProofError> {
         let mut sum = GradSum::new(st_pp.model.profile());
         if !shares.is_empty() {
-            let ratio = self.share_ratio(st_pp.stacked);
+            let ratio = self.share_ratio(st_pp.stacked, height - 1);
             let mut keyed = Vec::with_capacity(shares.len());
             for r in shares {
                 let l = r.lane as usize;

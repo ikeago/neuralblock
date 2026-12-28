@@ -25,6 +25,7 @@ fn main() {
         Some("--neuralhash-selftest") => neuralhash_selftest(),
         Some("--chain-selftest") => chain_selftest(),
         Some("--work-selftest") => work_selftest(),
+        Some("--gpu-selftest") => gpu_selftest(&args[2..]),
         Some("--run") => nb_node::daemon::run(&args[1..]),
         Some("--genesis") => print_genesis(&args[1..]),
         Some("--help") | Some("-h") | None => {
@@ -50,6 +51,7 @@ usage:\n\
   nb-node --neuralhash-selftest  replay the pinned NeuralHash vectors through the linked reference\n\
   nb-node --chain-selftest       mine a regtest chain with shares and reorganise it\n\
   nb-node --work-selftest        build a job, mine it, submit it, connect the block\n\
+  nb-node --gpu-selftest [N]     (cuda build) self-test CUDA device N against the C reference, then exit\n\
   nb-node --genesis [--testnet|--regtest]  print the genesis and the network parameters\n\
   nb-node --run [--testnet|--regtest] [options]  run the node"
     );
@@ -94,6 +96,36 @@ fn selftest() -> i32 {
     let steady = (1u64..40).all(|h| p.next_bits(h - 1, 1_800_000_000 + 600 * (h - 1)).ok() == Some(0xBB80_0000));
     ok("asert steady blocks keep the target", steady, &mut fail);
     verdict("selftest", fail)
+}
+
+/// On-demand GPU self-test (the self-test is no longer run on every `--run` start, 2026-12-27 user decision): runs
+/// every kernel path of CUDA device N (default 0) against the C reference, prints the per-path times, then exits.
+#[cfg(feature = "cuda")]
+fn gpu_selftest(args: &[String]) -> i32 {
+    let index: usize = args.iter().find_map(|a| a.parse().ok()).unwrap_or(0);
+    eprintln!("GPU {index}: testing every kernel path against the C reference (a minute or two)...");
+    let Some(dev) = nb_pow::cuda::devices().into_iter().find(|d| d.index == index) else {
+        eprintln!("there is no GPU {index}");
+        return 1;
+    };
+    match nb_pow::cuda::selftest_device(&dev) {
+        Ok(times) => {
+            for (k, s) in times {
+                println!("ok   {} path: {s:.1} s", k.name());
+            }
+            verdict(&format!("gpu selftest (GPU {index})"), 0)
+        }
+        Err(e) => {
+            println!("FAIL {e}");
+            verdict(&format!("gpu selftest (GPU {index})"), 1)
+        }
+    }
+}
+
+#[cfg(not(feature = "cuda"))]
+fn gpu_selftest(_args: &[String]) -> i32 {
+    eprintln!("nb-node: --gpu-selftest needs a node built with the cuda feature");
+    2
 }
 
 fn neuralhash_selftest() -> i32 {

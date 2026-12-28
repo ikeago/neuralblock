@@ -18,8 +18,9 @@
 pub mod crawl;
 pub mod db;
 pub mod dns;
+pub mod relay;
 
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpListener, ToSocketAddrs, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -47,6 +48,9 @@ pub struct Config {
     pub allow_local: bool,
     /// How often the answer list is rebuilt from the book.
     pub refresh: Duration,
+    /// A TCP address to serve addresses on over the p2p protocol (relay mode, for hosts that expose only TCP -- no
+    /// UDP/53 DNS). `None` to not run it.
+    pub relay_listen: Option<SocketAddr>,
 }
 
 /// The state the DNS thread answers from: the pinned addresses and the good nodes, best first.
@@ -116,7 +120,33 @@ impl Seeder {
         self.spawn_crawlers();
         self.spawn_refresher();
         self.spawn_dns(socket);
+        if let Some(ra) = self.cfg.relay_listen {
+            self.spawn_relay(TcpListener::bind(ra)?);
+        }
         Ok(local)
+    }
+
+    /// Serves addresses over the p2p protocol on a TCP listener (relay mode): one thread accepts, each connection is
+    /// served on its own and answered from the current `answers` (the pinned nodes and the good peers).
+    fn spawn_relay(&self, listener: TcpListener) {
+        let (net, answers, allow_local, stop) =
+            (self.cfg.net.clone(), self.answers.clone(), self.cfg.allow_local, self.stop.clone());
+        thread::spawn(move || {
+            for conn in listener.incoming() {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(stream) = conn else { continue };
+                let (net, answers) = (net.clone(), answers.clone());
+                thread::spawn(move || {
+                    let (pinned, good) = {
+                        let a = answers.read().expect("answers");
+                        (a.pinned.clone(), a.good.clone())
+                    };
+                    crate::relay::serve(stream, &net, &pinned, &good, allow_local);
+                });
+            }
+        });
     }
 
     fn spawn_crawlers(&self) {

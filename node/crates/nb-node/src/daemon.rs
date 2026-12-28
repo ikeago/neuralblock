@@ -300,6 +300,7 @@ pub fn run(args: &[String]) -> i32 {
             return 1;
         }
     };
+    let gpu_only = access.gpu_only;
     crate::rpc_model::configure(access);
     let options = match parse_options(&args) {
         Ok(o) => o,
@@ -334,6 +335,7 @@ pub fn run(args: &[String]) -> i32 {
     if evaluator.is_some() {
         configured.chain.evaluator = evaluator;
     }
+    configured.chain.gpu_only = gpu_only;
     let live = Live::new();
     let log = Arc::new(Log::new(live.clone(), options.color));
     // A full node without a GPU (and without remote verifiers) checks every listed share on the CPU: on a chain whose
@@ -786,7 +788,15 @@ mod tests {
             let port = format!(":{}", net.ports().0);
             for s in net.default_seeds() {
                 assert!(is_target(s), "the default seeds are HOST:PORT: {s}");
-                assert!(s.ends_with(&port), "a default seed uses its network's P2P port: {s}");
+                // v1.1.2 uses two TCP relays with assigned ports. Keep the ordinary
+                // network port check for full nodes, other networks and older builds.
+                let host = s.rsplit_once(':').unwrap().0;
+                let expected = match (net, params::PROTOCOL_VERSION, host) {
+                    (Network::Mainnet, 3, "seed1.neuralblockco.fun") => ":32704",
+                    (Network::Mainnet, 3, "seed2.neuralblockco.fun") => ":49343",
+                    _ => port.as_str(),
+                };
+                assert!(s.ends_with(expected), "expected {host}{expected}, got {s}");
             }
         }
         assert!(Network::Testnet.default_seeds().len() >= 2, "the testnet has default seeds");
