@@ -294,6 +294,10 @@ pub fn run(args: &[String]) -> i32 {
         }
         last.0 = now;
         let s = miner.stats();
+        let progress = s.startup_status();
+        if !progress.is_empty() {
+            println!("  {progress}");
+        }
         println!(
             "{:>6}s  {}  shares {}  blocks {} (accepted {}, rejected {})",
             started.elapsed().as_secs(),
