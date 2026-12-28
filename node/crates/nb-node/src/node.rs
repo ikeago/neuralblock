@@ -188,6 +188,7 @@ pub struct Node {
     pub(crate) miners: Arc<MinerSet>,
     /// Unix time of the last job push; held while a push runs, so pushes reach the miners in the order they were made.
     pub(crate) job_push: Arc<Mutex<u64>>,
+    work_submit: Arc<Mutex<()>>,
     pub(crate) network: NetworkParams,
     pub(crate) verify_pow: bool,
     /// `--pow-budget`: attempts per window for one peer session; `None` follows the model's shape
@@ -534,6 +535,7 @@ impl Node {
             peers,
             miners,
             job_push: Arc::new(Mutex::new(now)),
+            work_submit: Arc::default(),
             network: config.network,
             verify_pow: config.verify_pow,
             pow_budget: None,
@@ -1050,9 +1052,10 @@ impl Node {
             drop(inner);
             trace_rss(&format!("connected {} at height {h}", short(&id)));
             self.spawn_publish(tip_state, h);
+            // The verified tip is committed. Notify peers before preparing local jobs.
+            self.announce(InvKind::Block, &[id], None);
             self.push_job_to_miners();
             trace_rss("jobs pushed after the block");
-            self.announce(InvKind::Block, &[id], None);
             crate::startup::save_state(self, h, false);
             return Ok(BlockOutcome::Connected { height: h });
         }
@@ -1086,6 +1089,7 @@ impl Node {
     /// hold it as long as a fetch takes (minutes on a ledger node whose fetches wait for peer sessions that wait for it).
     fn activate(&self, id: [u8; 32]) -> Result<BlockOutcome, NodeError> {
         let mut prepared = false;
+        let mut seed: Option<ReplayedStates> = None;
         loop {
             let inner = self.lock_inner();
             let height = *inner.heights.get(&id).ok_or(NodeError::Orphan)?;
@@ -1106,7 +1110,31 @@ impl Node {
             let missing = branch_to(&inner, id)
                 .is_some_and(|(_, br)| br.iter().any(|b| !inner.side_models.contains_key(&b.id())));
             if !missing {
-                return self.switch_to(inner, id);
+                let fork = fork_height(&inner, &id).ok_or(NodeError::Orphan)?;
+                let fid = inner.state.id_at(fork);
+                if inner.state.state_at(fork).is_some() {
+                    return self.switch_to(inner, id);
+                }
+                if seed.as_ref().is_some_and(|(key, _, _)| *key == fid) {
+                    return self.switch_prepared(inner, id, seed);
+                }
+                let plan = inner.state.states_at_plan(fork).map_err(|_| NodeError::Orphan)?;
+                drop(inner);
+                // Never take the replay mutex under the node lock. Recheck work, fork ID and branch states after replay.
+                let mut last = self.replayed.lock().unwrap_or_else(|e| e.into_inner());
+                if last.as_ref().is_none_or(|(key, _, _)| *key != fid) {
+                    *last = None;
+                    let (p, pp) = match plan {
+                        StatesAt::Kept(p, pp) => (p, pp),
+                        StatesAt::Replay(r) => match r.run(&self.network.chain) {
+                            Ok(pair) => pair,
+                            Err(_) => return Ok(BlockOutcome::Side { height }),
+                        },
+                    };
+                    *last = Some((fid, p, pp));
+                }
+                seed = last.clone();
+                continue;
             }
             drop(inner);
             if prepared {
@@ -1177,7 +1205,15 @@ impl Node {
     /// whose fork is more than `MAX_DEEP_REORG` below the tip stays a side branch (`Side`). When a branch block does not
     /// connect the old chain is restored, the block is marked invalid (unless the check could not be done), and the
     /// error is returned.
-    pub(crate) fn switch_to(&self, mut inner: InnerGuard<'_>, target: [u8; 32]) -> Result<BlockOutcome, NodeError> {
+    pub(crate) fn switch_to(&self, inner: InnerGuard<'_>, target: [u8; 32]) -> Result<BlockOutcome, NodeError> {
+        self.switch_prepared(inner, target, None)
+    }
+    fn switch_prepared(
+        &self,
+        mut inner: InnerGuard<'_>,
+        target: [u8; 32],
+        seed: Option<ReplayedStates>,
+    ) -> Result<BlockOutcome, NodeError> {
         let height = *inner.heights.get(&target).ok_or(NodeError::Orphan)?;
         let Some(fork_height) = fork_height(&inner, &target) else {
             drop(inner);
@@ -1232,7 +1268,7 @@ impl Node {
             }
             r
         } else {
-            inner.state.reorg_verified_at(fork_height, &branch, &verified)
+            inner.state.reorg_prepared(fork_height, &branch, &verified, seed)
         };
         if let Err((at, e)) = result {
             // A branch block that does not connect (its transactions, its body) is invalid for good, as Bitcoin Core
@@ -1315,9 +1351,10 @@ impl Node {
         // miner that lost one says `MSG_NEED`. Forgetting them sent the whole model again after every sibling
         // (288 MB per job at P6).
         self.miners.broadcast(&nb_work::frame(nb_work::MSG_STOP, &[]));
+        // The verified tip is committed. Notify peers before preparing local jobs.
+        self.announce(InvKind::Block, &[tip], None);
         self.push_job_to_miners();
         trace_rss("jobs pushed after the reorganisation");
-        self.announce(InvKind::Block, &[tip], None);
         crate::startup::save_state(self, new_height, true);
         Ok(BlockOutcome::Reorged { height: new_height, disconnected, connected })
     }
@@ -1613,6 +1650,18 @@ impl Node {
         if due {
             self.push_job_to_miners();
         }
+    }
+
+    /// Give the first local solution a chance to finish before validating a competing
+    /// submission. If that solution failed, the waiting miner can still win.
+    pub fn submit_current_work(&self, id: u64, extranonce: &[u8], time: u64, nonce: u64) -> Result<u32, u8> {
+        let _turn = self.work_submit.lock().unwrap_or_else(|e| e.into_inner());
+        let (parent, _, _) = self.job_summary(id).ok_or(4u8)?;
+        if parent != self.tip_id() {
+            trace_work("work service skipped a superseded local submission");
+            return Err(3);
+        }
+        self.accept_submit(id, extranonce, time, nonce)
     }
 
     /// Rebuilds a block from a work submission and accepts it. The error is a
