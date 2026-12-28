@@ -268,3 +268,58 @@ fn gaming_a_fake_slow_chain_or_late_block_needs_timestamps_beyond_the_future_lim
         "stretched intervals run ahead of the clock"
     );
 }
+
+// The minimum-share list tracks a scheduled SHARE_RATIO change: `k_full = R/2` uses the grandparent's ratio
+// (`share_ratio of the round block P`), so when the ratio is cut at an activation height the required minimum
+// falls with it — the throughput cut must not leave the old, now-unmeetable minimum in force. Ratio 40 -> 20 at
+// height 5, so a full 600 s round needs 20 shares while the grandparent is below 5 and 10 once it is at or above 5.
+#[test]
+fn the_minimum_tracks_a_ratio_activation() {
+    let mut p = demo::regtest_params_no_growth(T0);
+    p.share_ratio = [RATIO, RATIO / 2]; // 40 / 20
+    p.share_ratio_at = Some((5, [RATIO / 2, RATIO / 4])); // 20 / 10 from height 5
+    p.min_shares_from = Some(3);
+    let mut s = demo::regtest_state(p);
+    s.verify_pow = false;
+
+    // Up to height 4: the grandparent (height 3) is below the activation, so the full-round minimum is still 20.
+    let mut pending = honest(&mut s, 4, 600, 40);
+    assert_eq!(s.height(), 4);
+    assert_eq!(kmin(&s, 600).kmin, 20, "old ratio: full round needs R/2 = 20");
+
+    // Grow past the activation, carrying each round forward; an honest chain stays valid across the change. From a
+    // block whose grandparent is at height >= 5 the minimum is the new R/2 = 10.
+    for _ in 0..3 {
+        let (_, ok, round) = next(&mut s, &pending, pending.len(), 600, 40);
+        assert!(ok, "honest block at height {} connects across the activation", s.height());
+        pending = round;
+    }
+    assert!(s.height() >= 7);
+    assert_eq!(kmin(&s, 600).kmin, 10, "new ratio: full round needs the new R/2 = 10");
+}
+
+#[test]
+fn a_large_share_ratio_cut_caps_the_minimum_at_max_listed_on_the_straddle_block() {
+    // A cut of more than 4x (mainnet: 8,800 -> 1,000) makes the old-ratio minimum exceed the NEW MAX_LISTED at the
+    // activation block: that block lists its parent's round (old ratio) but may list at most 2 * new_ratio records.
+    // The minimum is capped at MAX_LISTED so the straddle block stays minable (otherwise min > max = unminable).
+    let mut p = demo::regtest_params_no_growth(T0);
+    p.share_ratio = [RATIO, RATIO / 2]; // 40 / 20
+    p.min_shares_from = Some(0);
+    p.share_ratio_at = Some((6, [4, 2])); // 10x cut from height 6: new MAX_LISTED = 2 * 4 = 8
+    let mut s = demo::regtest_state(p);
+    s.verify_pow = false;
+
+    // Honest chain to height 5 (one below the activation); below it the old ratio holds and the cap never binds.
+    honest(&mut s, 5, 600, 40);
+    assert_eq!(s.height(), 5);
+    assert_eq!(s.params.max_listed(false, 5), 80, "below the activation MAX_LISTED = 2 * 40");
+
+    // The next block (height 6) is the straddle. Its parent's round used ratio 40 -> uncapped full-round minimum 20,
+    // but MAX_LISTED at height 6 is 2 * 4 = 8. The minimum must be capped at 8, not the unminable 20.
+    assert_eq!(s.height() + 1, 6, "the next block is the activation height");
+    assert_eq!(s.params.max_listed(false, 6), 8, "at the activation MAX_LISTED = 2 * 4");
+    let m = kmin(&s, 600);
+    assert_eq!(m.kmin, 8, "kmin capped at MAX_LISTED (8), not the old-ratio full-round 20");
+    assert!(m.kmin <= s.params.max_listed(false, 6), "the minimum never exceeds what the block may list");
+}

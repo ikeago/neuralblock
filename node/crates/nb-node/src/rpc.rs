@@ -491,7 +491,7 @@ fn dispatch(node: &Node, request: &Value) -> Result<Value, RpcError> {
                 let over = times.len().saturating_sub(nb_chain::params::RECENT_TIMES);
                 times.drain(..over);
                 let slow = nb_chain::slow_chain(&times, inner.state.params.target_spacing.max(1));
-                let ratio = inner.state.params.share_ratio(tip.stacked);
+                let ratio = inner.state.params.share_ratio(tip.stacked, inner.state.height());
                 let div = if slow { nb_chain::params::SLOW_SHARE_DIV } else { nb_chain::params::MIN_SHARE_DIV };
                 (min, held, inner.work.records(&inner.state.tip_id()).len(), ratio / div, tip.time)
             };
@@ -502,7 +502,7 @@ fn dispatch(node: &Node, request: &Value) -> Result<Value, RpcError> {
             map.insert("openheld".to_string(), Value::Number(open_held as i64));
             map.insert("openkfull".to_string(), Value::Number(open_full.min(i64::MAX as u64) as i64));
             map.insert("tiptime".to_string(), Value::Number(tip_time.min(i64::MAX as u64) as i64));
-            let ratio = { node.network().chain.share_ratio(node.tip_state().stacked) };
+            let ratio = { node.network().chain.share_ratio(node.tip_state().stacked, node.height()) };
             map.insert("shareratio".to_string(), Value::Number(ratio.min(i64::MAX as u64) as i64));
             Ok(Value::Object(map))
         }
@@ -561,6 +561,11 @@ fn dispatch(node: &Node, request: &Value) -> Result<Value, RpcError> {
         "askmodel" => crate::rpc_model::askmodel(node, params),
         "getmodelstats" => crate::rpc_model::getmodelstats(node),
         "getreplaystats" => Ok(node.replay_stats()),
+        // Operator tool (the node rules, not consensus): bring the replay device's next self-test forward so a GPU
+        // out of service returns without waiting out RETEST_EVERY. "switch to GPU now".
+        "gpuretest" => Ok(Value::String(
+            if node.request_gpu_retest() { "retest requested" } else { "no device evaluator configured" }.into(),
+        )),
         // Chain operator tools (Bitcoin Core's; the node rules): this node's view only, never a consensus rule.
         "invalidateblock" => {
             let id = block_hash(params)?;

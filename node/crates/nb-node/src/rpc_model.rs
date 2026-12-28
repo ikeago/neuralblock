@@ -75,7 +75,22 @@ pub struct AccessConfig {
     pub remote_replay: bool,
     /// `--no-cpu-fallback`: calls the remote verifiers cannot answer wait for them instead of running on the CPU.
     pub no_cpu_fallback: bool,
+    /// `--audit-every N`: one attempt in N is recomputed on the reference engine as a background self-check. `None`
+    /// uses `AUDIT_EVERY_DEFAULT`. Larger is lighter: a reference recompute is a full attempt (tens of seconds at S6),
+    /// so a small value keeps the auditor perpetually busy and starves the per-block work on a single card.
+    pub audit_every: Option<u64>,
+    /// `--self-test`: run the CUDA backend's start-up self-test against the C reference before use. Opt-in
+    /// (2026-12-27 user decision); off by default so a node starts without the one-to-two-minute check. Run it on
+    /// demand with `nb-node --gpu-selftest`.
+    pub self_test: bool,
+    /// `--gpu-only`: when the device is out of service a block check returns `Unavailable` (retry when the GPU is
+    /// back) instead of falling back to the slow CPU reference engine. Pairs with the 30 s `RETEST_EVERY`.
+    pub gpu_only: bool,
 }
+
+/// Default `--audit-every`: about one background audit per full block list at S6 (a faulty device is also caught by
+/// the second-path re-evaluation of every winning nonce, so the background audit is a secondary net).
+pub const AUDIT_EVERY_DEFAULT: u64 = 20_000;
 
 /// Takes the model-access options out of `args`; returns the other arguments and the options.
 pub fn take_args(args: &[String]) -> Result<(Vec<String>, AccessConfig), String> {
@@ -105,6 +120,16 @@ pub fn take_args(args: &[String]) -> Result<(Vec<String>, AccessConfig), String>
                 i += 1;
                 continue;
             }
+            "--self-test" => {
+                cfg.self_test = true;
+                i += 1;
+                continue;
+            }
+            "--gpu-only" => {
+                cfg.gpu_only = true;
+                i += 1;
+                continue;
+            }
             "--remote-replay" => {
                 cfg.remote_replay = true;
                 i += 1;
@@ -119,6 +144,9 @@ pub fn take_args(args: &[String]) -> Result<(Vec<String>, AccessConfig), String>
                 cfg.no_cpu_fallback = false;
                 i += 1;
                 continue;
+            }
+            "--audit-every" => {
+                cfg.audit_every = Some(value()?.parse().map_err(|_| "--audit-every takes a number".to_string())?)
             }
             _ => {
                 rest.push(args[i].clone());
@@ -159,9 +187,15 @@ pub fn evaluator(cfg: &AccessConfig) -> Result<Option<Arc<dyn nb_pow::neuralhash
     eprintln!("GPU {index}: finding the device");
     let device =
         nb_pow::cuda::devices().into_iter().find(|d| d.index == index).ok_or(format!("there is no GPU {index}"))?;
-    // The self-test runs every kernel path against the reference before the device is used: a minute or two.
-    eprintln!("GPU {index}: testing it against the reference implementation before use (a minute or two)...");
-    let ev = nb_pow::cuda::GpuEvaluator::new(&device, None, 8, 512 << 20, 64)?;
+    // Opt-in self-test (2026-12-27): only with `--self-test` does every kernel path run against the reference before
+    // use (a minute or two). Otherwise the device is used at once and the background audit catches a faulty kernel.
+    if cfg.self_test {
+        eprintln!("GPU {index}: testing it against the reference implementation before use (a minute or two)...");
+    }
+    let audit_every = cfg.audit_every.unwrap_or(AUDIT_EVERY_DEFAULT);
+    // VRAM reserve raised 512 -> 1536 MiB: headroom for the i64 step buffer and allocation spikes during replay, so
+    // the device does not hit cudaMalloc OOM under memory pressure. (external report, 2026-12-27)
+    let ev = nb_pow::cuda::GpuEvaluator::new(&device, None, 8, 1536 << 20, audit_every, cfg.self_test)?;
     eprintln!("replay of listed shares on {}", ev.name());
     // The round's running sums stay on the device while it has room, else on the host around the same device (a miner
     // sharing the card leaves no room): either way a block's list is summed while its round runs.
@@ -640,6 +674,19 @@ mod tokenizer_tests {
         assert_eq!(rest, ["--testnet", "--lanes", "/data/lanes"]);
         assert_eq!(cfg.lanes, Some(PathBuf::from("/data/lanes")));
         assert_eq!(cfg.tokenizer, Some(PathBuf::from("/t.json")));
+    }
+
+    // `--audit-every N` sets the background audit rate and is taken out of the daemon's arguments; without it the
+    // option is None (the call site applies AUDIT_EVERY_DEFAULT), and a non-number is rejected.
+    #[test]
+    fn audit_every_option() {
+        let (rest, cfg) = take_args(&["--run", "--audit-every", "50000"].map(String::from)).unwrap();
+        assert_eq!(cfg.audit_every, Some(50_000));
+        assert_eq!(rest, ["--run"]);
+        let (_, none) = take_args(&["--run"].map(String::from)).unwrap();
+        assert_eq!(none.audit_every, None);
+        const _: () = assert!(AUDIT_EVERY_DEFAULT >= 1);
+        assert!(take_args(&["--audit-every", "lots"].map(String::from)).is_err());
     }
 
     // Risk: a tokenizer.json in the lanes directory that is not the pinned file (damaged, or another tokenizer that

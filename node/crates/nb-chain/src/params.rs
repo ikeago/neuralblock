@@ -108,6 +108,10 @@ pub struct ChainParams {
     pub treasury_lock_type: u8,
     /// `SHARE_RATIO` before and after the stack event.
     pub share_ratio: [u64; 2],
+    /// A scheduled `SHARE_RATIO` change (settable per network; `None` keeps `share_ratio` for the whole chain): from
+    /// the given height the ratio is this `[pre_stack, post_stack]` instead. Height-gated so blocks below the
+    /// activation stay valid at the old ratio; `MAX_LISTED` and the minimum-share list track it automatically.
+    pub share_ratio_at: Option<(u32, [u64; 2])>,
     pub stack_attempts: u64,
     /// Test runs only (testnet and regtest, `NB_STACK_OVERRIDE`; `None` on every network otherwise): the stack event also
     /// triggers after the block at this height, so a short run reaches it.
@@ -129,6 +133,10 @@ pub struct ChainParams {
     /// winning attempt with fetched bound-sum chunks and takes the model step from the coded update, checked against
     /// the commitments.
     pub ledger: Option<Arc<dyn crate::ledger::LedgerSource>>,
+    /// `--gpu-only` (the node rules, not a consensus value): when a device evaluator is out of service, a block check
+    /// returns `Unavailable` (retry when the GPU is back) instead of falling to the CPU reference engine. With the
+    /// 30 s device retest this bounds the wait; default false (the CPU reference stays the fallback).
+    pub gpu_only: bool,
     /// The genesis profile (S6, one lane).
     pub profile_base: Arc<Profile>,
     /// The stacked profile at 2^g lanes, `g = 0, 1, ...` (S24).
@@ -137,19 +145,27 @@ pub struct ChainParams {
 }
 
 impl ChainParams {
-    /// The share ratio of the model before (`false`) or after (`true`) the stack event.
-    pub fn share_ratio(&self, stacked: bool) -> u64 {
-        self.share_ratio[stacked as usize]
+    /// The share ratio of the model before (`false`) or after (`true`) the stack event, at chain `height`. Applies the
+    /// scheduled change (`share_ratio_at`) from its activation height. `BlockState` does not store a height, so each
+    /// consensus caller passes the height the spec keys to: a share check uses the round block `P`'s height (the shares
+    /// of `P`'s round use `SHARE_RATIO(height(P))`, §5), and `max_listed` uses the listing block's own height
+    /// `height(B)` (§5). Producer and validator derive the same height, so a block straddling the activation validates
+    /// identically on every node.
+    pub fn share_ratio(&self, stacked: bool, height: u32) -> u64 {
+        match self.share_ratio_at {
+            Some((at, r)) if height >= at => r[stacked as usize],
+            _ => self.share_ratio[stacked as usize],
+        }
     }
 
     /// Most share records a block may list: `MAX_LISTED = 2 · SHARE_RATIO` (the consensus rules).
-    pub fn max_listed(&self, stacked: bool) -> usize {
-        (2 * self.share_ratio(stacked)) as usize
+    pub fn max_listed(&self, stacked: bool, height: u32) -> usize {
+        (2 * self.share_ratio(stacked, height)) as usize
     }
 
     /// `PEER_ATTEMPT_BUDGET = 2 · (1 + SHARE_RATIO)` new attempt evaluations per peer per 600 s (§8.3).
-    pub fn peer_attempt_budget(&self, stacked: bool) -> u64 {
-        2 * (1 + self.share_ratio(stacked))
+    pub fn peer_attempt_budget(&self, stacked: bool, height: u32) -> u64 {
+        2 * (1 + self.share_ratio(stacked, height))
     }
 
     /// The profile of a model with `lanes` lanes, before or after the stack event.

@@ -61,12 +61,13 @@ struct RoundSlot {
 }
 
 /// Device memory one resident round needs for `profile` at `batch`: the model (W16 and its two int8 copies), the bound
-/// sum at level 2 (4 bytes per trunk entry, in whole chunks), the running sum (4 bytes per entry while in i32) and the
-/// workspace.
+/// sum at level 2 (4 bytes per trunk entry, in whole chunks), the running sum (12 bytes per entry: the 4-byte i32 sum
+/// plus the 8-byte-per-entry i64 buffer the step allocates during replay) and the workspace. Counting only the i32 sum
+/// undercounted VRAM by ~8 bytes per entry, causing `cudaMalloc: out of memory` during replay. (external report, 2026-12-27)
 pub fn round_bytes(profile: &crate::neuralhash::Profile, batch: usize) -> usize {
     let entries: usize = profile.tensors().iter().map(|t| t.len()).sum();
     let bind = BoundSum::chunks_of(profile) as usize * BIND_CHUNK * 4;
-    super::model_bytes(profile) + bind + 4 * entries + super::workspace_bytes(profile, batch)
+    super::model_bytes(profile) + bind + 12 * entries + super::workspace_bytes(profile, batch)
 }
 
 /// A self-tested device as an [`Evaluator`].
@@ -93,7 +94,7 @@ pub struct GpuEvaluator {
 
 /// A device out of service runs its start-up self-test again this often (on a background thread) and returns to
 /// service when it passes.
-pub const RETEST_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+pub const RETEST_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 /// Summed runs per running-sum audit, in units of `audit_every`.
 const SUM_AUDIT_EVERY: u64 = 8;
 
@@ -135,8 +136,15 @@ impl GpuEvaluator {
         max_batch: usize,
         reserve: usize,
         audit_every: u64,
+        self_test: bool,
     ) -> Result<GpuEvaluator, String> {
-        selftest_device(device)?;
+        // Hard rule 2 relaxed (2026-12-27, user decision): the start-up self-test is opt-in (`self_test`); it no
+        // longer runs on every start. The background reference audit and the second-path re-check of winning nonces
+        // stay on, so a faulty kernel is still caught while in service. Run it on demand with `nb-node --gpu-selftest`
+        // or `nb-miner-gpu --selftest`.
+        if self_test {
+            selftest_device(device)?;
+        }
         let kernel = match kernel.or(device.default_kernel()) {
             Some(k) if device.kernels.contains(&k) => k,
             Some(k) => return Err(format!("{} cannot run the {} path", device.label(), k.name())),
@@ -148,7 +156,10 @@ impl GpuEvaluator {
             second: device.second_path(kernel),
             max_batch: max_batch.max(1),
             reserve,
-            audit_every: audit_every.max(1),
+            // 0 disables the background CPU reference audits. Was `.max(1)`, which turned `--audit-every 0` into an
+            // audit on every attempt (50-80 s CPU reference stalls). The modulus sites below guard against 0.
+            // (external report, 2026-12-27)
+            audit_every,
             evaluated: AtomicU64::new(0),
             summed: AtomicU64::new(0),
             out: AtomicBool::new(false),
@@ -218,6 +229,17 @@ impl GpuEvaluator {
             return;
         }
         *at = Some(std::time::Instant::now());
+        // Free the device buffers before the self-test, or its cudaMalloc fails OOM while this round's buffers are
+        // still resident -- the retest would then never pass and the device would stay out of service for good.
+        // (external report, 2026-12-27)
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.ws = None;
+            inner.ws2 = None;
+            inner.model = None;
+            inner.audit_state = None;
+            inner.audit_bind = None;
+            inner.rounds.clear();
+        }
         let (device, running, passed) = (self.device.clone(), self.retesting.clone(), self.retest_passed.clone());
         std::thread::spawn(move || {
             match selftest_device(&device) {
@@ -226,6 +248,15 @@ impl GpuEvaluator {
             }
             running.store(false, Ordering::SeqCst);
         });
+    }
+
+    /// Brings the next self-test of a device out of service forward to now (the `gpuretest` RPC, "switch to GPU
+    /// now"): the next use re-tests immediately instead of waiting up to `RETEST_EVERY`. A no-op while in service.
+    pub fn force_retest(&self) {
+        if let Ok(mut at) = self.retest_at.lock() {
+            *at = None;
+        }
+        self.maybe_return();
     }
 
     /// Offers the running-sum contribution of one attempt of a summed run for audit, when one is due and the auditor
@@ -243,6 +274,9 @@ impl GpuEvaluator {
         bind: &Bind,
         key: BindKey,
     ) -> Result<(), String> {
+        if self.audit_every == 0 {
+            return Ok(()); // audits disabled (external report, 2026-12-27)
+        }
         let every = self.audit_every.saturating_mul(SUM_AUDIT_EVERY).max(1);
         if !self.summed.fetch_add(1, Ordering::Relaxed).is_multiple_of(every) || !self.auditor.is_idle() {
             return Ok(());
@@ -373,7 +407,10 @@ impl GpuEvaluator {
         bind: &Bind,
         (key, a): (BindKey, GpuAttempt),
     ) {
-        if !self.evaluated.fetch_add(1, Ordering::Relaxed).is_multiple_of(self.audit_every) || !self.auditor.is_idle() {
+        if self.audit_every == 0
+            || !self.evaluated.fetch_add(1, Ordering::Relaxed).is_multiple_of(self.audit_every)
+            || !self.auditor.is_idle()
+        {
             return;
         }
         if inner.audit_state.as_ref().is_none_or(|(id, _)| id != weights_id) {
@@ -733,6 +770,10 @@ impl Evaluator for GpuEvaluator {
     fn report_mismatch(&self, why: &str) {
         let _ = self.take_out(&format!("the reference disagreed with a device result ({why})"));
     }
+
+    fn request_retest(&self) {
+        self.force_retest();
+    }
 }
 
 #[cfg(test)]
@@ -757,7 +798,7 @@ mod tests {
         let items: Vec<Item> =
             (0..6u8).map(|i| Item { key: *blake3::hash(&[i]).as_bytes(), lane: 0, dataset: ds.clone() }).collect();
         let device = super::super::devices().into_iter().next().expect("a device");
-        let gpu = GpuEvaluator::new(&device, None, 4, 0, 1).expect("self-tested device");
+        let gpu = GpuEvaluator::new(&device, None, 4, 0, 1, true).expect("self-tested device");
         // a bound sum from the reference's sum of the six attempts
         let mut s0 = GradSum::new(&profile);
         Reference.add_to_sum(&st, &wid, &items, 1, Bind { level: 0, sum: &BoundSum::empty() }, &mut s0).unwrap();

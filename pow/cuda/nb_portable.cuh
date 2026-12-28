@@ -566,7 +566,16 @@ static inline void dfree(void *p) {
     }
 }
 static inline void h2d(void *d, const void *h, size_t n) {
-    if (n && !g_nb_dry && cudaMemcpyAsync(d, h, n, cudaMemcpyHostToDevice, g_nb_stream) != cudaSuccess) NB_FAIL("h2d");
+    /* Report the real CUDA error, not a bare "h2d": cudaMemcpyAsync returns the (often deferred) status of an earlier
+     * async op, so the string names the actual fault (out of memory / illegal access / invalid argument / ...). */
+    if (n && !g_nb_dry) {
+        cudaError_t e = cudaMemcpyAsync(d, h, n, cudaMemcpyHostToDevice, g_nb_stream);
+        if (e != cudaSuccess) {
+            char msg[160];
+            snprintf(msg, sizeof msg, "h2d of %zu bytes: %s", n, cudaGetErrorString(e));
+            NB_FAIL(msg);
+        }
+    }
 }
 static inline void d2h(void *h, const void *d, size_t n) {
     if (n && (cudaMemcpyAsync(h, d, n, cudaMemcpyDeviceToHost, g_nb_stream) != cudaSuccess ||
