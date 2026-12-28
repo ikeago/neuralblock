@@ -136,6 +136,7 @@ pub enum Outcome {
 
 /// Everything that one frame shows.
 struct View<'a> {
+    progress: String,
     info: &'a Info,
     hardware: &'a Hardware,
     online: bool,
@@ -449,8 +450,8 @@ fn render(v: &View, t: f64, flash: Option<u32>, scroll: &mut usize, width: usize
     let right = miner_column(v, t, flash, right_width);
     let mut out = String::from("\x1b[H");
     out.push_str(BG);
-    let subs =
-        ["", v.info.title.as_str(), "training steps as proof of work", v.info.node.as_str(), v.info.device.as_str()];
+    let subtitle = if v.progress.is_empty() { "training steps as proof of work" } else { &v.progress };
+    let subs = ["", v.info.title.as_str(), subtitle, v.info.node.as_str(), v.info.device.as_str()];
     for (i, logo) in LOGO.iter().enumerate() {
         // the solid letter is the live dot, in the accent colour
         let cut: usize = logo.char_indices().nth(12).map_or(logo.len(), |(b, _)| b);
@@ -588,6 +589,7 @@ pub fn run(session: &Session, info: &Info, hardware: &dyn Fn() -> Hardware) -> O
         }
         let hw = hardware();
         let view = View {
+            progress: stats.startup_status(),
             info,
             hardware: &hw,
             online: true,
@@ -628,6 +630,7 @@ mod tests {
 
     fn view<'a>(info: &'a Info, hardware: &'a Hardware, blocks: &'a [FoundBlock]) -> View<'a> {
         View {
+            progress: String::new(),
             info,
             hardware,
             online: true,
