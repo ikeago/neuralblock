@@ -240,7 +240,9 @@ const PROFILES_P24: [&str; 8] = [
 ];
 
 /// Protocol number of the `version` message. A node of another protocol does not connect.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// Bumped 2 -> 3 (2026-12-27, user): v3 nodes/seeders peer only with v3, isolating the upgraded
+/// network from pre-upgrade (v2) peers at the handshake (p2p.rs rejects a mismatched protocol).
+pub const PROTOCOL_VERSION: u32 = 3;
 /// Maximum simultaneous peer sessions, inbound and outbound together. Local policy: 10 are kept for the node's own
 /// outbound connections (8 full-relay, 2 block-only), the rest take inbound peers.
 pub const MAX_PEERS: usize = 40;
@@ -355,8 +357,10 @@ impl Network {
     pub fn default_seeds(self) -> &'static [&'static str] {
         match self {
             Network::Mainnet => &[
-                "seed1.neuralblockco.fun:7350",
-                "seed2.neuralblockco.fun:7350",
+                // seed1/seed2 are Railway-hosted relay seeders (nb-seeder --relay-listen); Railway's TCP proxy
+                // assigns these ports, so they are not 7350. node/node2 are full nodes reachable on 7350.
+                "seed1.neuralblockco.fun:32704",
+                "seed2.neuralblockco.fun:49343",
                 "node.neuralblockco.fun:7350",
                 "node2.neuralblockco.fun:7350",
             ],
@@ -450,6 +454,7 @@ impl Network {
                 p.profile_base = Profile::parse(PROFILE_P6).expect("profile P6");
                 p.profiles_stacked = PROFILES_P24.iter().map(|t| Profile::parse(t).expect("profile P24")).collect();
                 (p.share_ratio, p.max_delta_bytes) = (TESTNET_SHARE_RATIO, TESTNET_MAX_DELTA_BYTES);
+                p.share_ratio_at = None; // the mainnet SHARE_RATIO schedule does not apply to testnet's own chain
                 p.min_shares_from = Some(TESTNET_MIN_SHARES_FROM);
                 Ok(p)
             }
@@ -506,17 +511,30 @@ impl Network {
             treasury_lock: MAINNET_TREASURY_LOCK,
             treasury_lock_type: LOCK_MLDSA65,
             share_ratio: [8_800, 2_800],
+            // Scheduled SHARE_RATIO cut: from the activation height the ratio is 1,000 (pre-stack) / 320 (post-stack),
+            // so the node verifies ~8.8x fewer shares per block and keeps up with the submission rate. Height-gated so
+            // blocks below it stay valid at 8,800. Settable: change the height/values here only. MAX_LISTED (2R) and
+            // the minimum share list (R/2, R/4) track it automatically — the straddle block's minimum is capped at
+            // MAX_LISTED so it stays minable (nb-chain). Activation 120 (2026-12-26): the node was paused at tip 119
+            // and the cut set to the very next block, so mining resumes straight into R=1,000 — the harder share
+            // target yields ~8.8x fewer shares per round, recovering the node from the 17,600-share R=8,800 rounds
+            // that had stalled it. Blocks <=119 stay R=8,800 (matching the chain as built); 120 is the straddle.
+            share_ratio_at: Some((120, [1_000, 320])),
             stack_attempts: 19_531_250,
             stack_at: None,
             root_split_attempts: 14_648_438,
             split_attempts: 976_563,
             max_lanes: 128,
-            checkpoint_every: 12,
+            // State checkpoint / growth-alignment cadence. 6 (was 12): the node saves state and re-verifies only the
+            // blocks since the last multiple of 6 on restart, halving restart re-verify time. Growth events still
+            // activate at a multiple of this; none have occurred, so the alignment change is harmless.
+            checkpoint_every: 6,
             verify_bind: 2,
             max_delta_bytes: 64 << 20,
             min_shares_from: Some(MAINNET_MIN_SHARES_FROM),
             evaluator: None,
             ledger: None,
+            gpu_only: false,
             profile_base: Profile::parse(PROFILE_S6).expect("profile S6"),
             profiles_stacked: PROFILES_S24.iter().map(|t| Profile::parse(t).expect("profile S24")).collect(),
             data,
@@ -543,7 +561,7 @@ impl Network {
             genesis: self.genesis(),
             chain: self.chain_params_from(lanes)?,
             // Set in each release once the network has a history (as Bitcoin Core's assumevalid and minimum work).
-            assume_valid: None,
+            assume_valid: assume_valid(self),
             min_chain_work: nb_chain::Work::ZERO,
             sync_min_sources: sync_min_sources(self),
             sync_lone_after_secs: sync_lone_after_secs(self),
@@ -559,11 +577,28 @@ const TESTNET_CHECKPOINTS: [(u32, &str); 3] = [
     (140, "f79646bcdbba287bc639e3f4c4e651a2fc8a2a6d15ea7d799350308cb6b1f509"),
 ];
 
-/// The checkpoints of a network, ascending: testnet's; none yet on mainnet and regtest.
+/// Mainnet checkpoints (node policy, the node rules): a block at a checkpoint height must have the given id, so a
+/// node converges on the launched chain and refuses a fork that does not pass through them (a fork that diverged more
+/// than `MAX_REORG` blocks back cannot be reorged to otherwise). Blocks 1/40/60/80/120/140/150/175 of the launched
+/// chain, ascending. 150 and 175 added 2026-12-27 (user) so the ledger and other nodes converge on the producer's
+/// chain rather than a competing fork they may have synced from another peer.
+const MAINNET_CHECKPOINTS: [(u32, &str); 8] = [
+    (1, "355e54217d5528f5a758cbd8d977b6f081629dcafba8937cb7b2fecf803f481d"),
+    (40, "d350018335eade8423564efaca9a79135749fb7982093717cfb259fb9ac125dc"),
+    (60, "eb2d0b5de48e1b02e19259e9df5673872a8dfe4351f181d603cb5927f090c2ed"),
+    (80, "232e7ec241478092a3ad2b9d649d19952ab0ee605e5edb1d91db3fe30b6a8221"),
+    (120, "1735f5cb2a918a268a5af7f38a0cdef60209828283ae6f1f9ee436354e5b545a"),
+    (140, "5d29dc82c6503883b15db265ce1a291b4d9dd5989e4bfe5a0d92e2b4fd28268f"),
+    (150, "d89141eedfc229907a102a9d31734e6dc2df996216c563e14c856e36dd316c36"),
+    (175, "cda007ebfa3f97e2d557b92cae4c3efaad557f5c3d15f28381994b1c767f5026"),
+];
+
+/// The checkpoints of a network, ascending: testnet's and mainnet's; none on regtest.
 fn checkpoints(network: Network) -> Vec<(u32, [u8; 32])> {
     let list: &[(u32, &str)] = match network {
         Network::Testnet => &TESTNET_CHECKPOINTS,
-        Network::Mainnet | Network::Regtest => &[],
+        Network::Mainnet => &MAINNET_CHECKPOINTS,
+        Network::Regtest => &[],
     };
     list.iter()
         .map(|(h, id)| {
@@ -574,6 +609,15 @@ fn checkpoints(network: Network) -> Vec<(u32, [u8; 32])> {
             (*h, out)
         })
         .collect()
+}
+
+/// The release's assumevalid anchor (Bitcoin Core style): the highest checkpoint, below which a syncing node need not
+/// re-verify every share. Mainnet only; testnet and regtest keep full verification from genesis.
+fn assume_valid(network: Network) -> Option<(u32, [u8; 32])> {
+    match network {
+        Network::Mainnet => checkpoints(network).last().copied(),
+        Network::Testnet | Network::Regtest => None,
+    }
 }
 
 /// The regtest network parameters (tests and local runs).
@@ -594,15 +638,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn checkpoints_are_ascending_above_genesis_and_only_on_testnet() {
+    fn checkpoints_are_ascending_above_genesis() {
+        for net in [Network::Testnet, Network::Mainnet] {
+            let c = checkpoints(net);
+            assert!(!c.is_empty());
+            assert!(c.windows(2).all(|w| w[0].0 < w[1].0), "ascending");
+            assert!(c.iter().all(|c| c.0 > 0 && c.1 != [0; 32]), "above the genesis block, real ids");
+        }
         let t = checkpoints(Network::Testnet);
         assert_eq!(t.iter().map(|c| c.0).collect::<Vec<_>>(), vec![40, 100, 140]);
-        assert!(t.windows(2).all(|w| w[0].0 < w[1].0), "ascending");
-        assert!(t.iter().all(|c| c.0 > 0 && c.1 != [0; 32]), "above the genesis block, real ids");
         let hex: String = t[2].1.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(hex, TESTNET_CHECKPOINTS[2].1, "the id bytes are the hex as printed by getblockhash");
-        assert!(checkpoints(Network::Mainnet).is_empty());
         assert!(checkpoints(Network::Regtest).is_empty());
+    }
+
+    // Mainnet carries the launched chain's checkpoints (1/40/60/80/120/140/150/175) and uses the highest as the
+    // assumevalid anchor; testnet and regtest keep no assumevalid. The checkpoint ids round-trip to the hashes
+    // getblockhash prints.
+    #[test]
+    fn mainnet_checkpoints_and_assume_valid() {
+        let cp = checkpoints(Network::Mainnet);
+        assert_eq!(cp.iter().map(|c| c.0).collect::<Vec<_>>(), vec![1, 40, 60, 80, 120, 140, 150, 175]);
+        assert_eq!(hex(&cp[0].1), "355e54217d5528f5a758cbd8d977b6f081629dcafba8937cb7b2fecf803f481d");
+        assert_eq!(hex(&cp[3].1), "232e7ec241478092a3ad2b9d649d19952ab0ee605e5edb1d91db3fe30b6a8221");
+        assert_eq!(hex(&cp[5].1), "5d29dc82c6503883b15db265ce1a291b4d9dd5989e4bfe5a0d92e2b4fd28268f");
+        assert_eq!(hex(&cp[7].1), "cda007ebfa3f97e2d557b92cae4c3efaad557f5c3d15f28381994b1c767f5026");
+        assert_eq!(assume_valid(Network::Mainnet), cp.last().copied());
+        assert_eq!(assume_valid(Network::Mainnet).map(|c| c.0), Some(175));
+        assert_eq!(assume_valid(Network::Testnet), None);
+        assert_eq!(assume_valid(Network::Regtest), None);
     }
 
     fn hex(bytes: &[u8]) -> String {

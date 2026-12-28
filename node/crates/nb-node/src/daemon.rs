@@ -300,6 +300,7 @@ pub fn run(args: &[String]) -> i32 {
             return 1;
         }
     };
+    let gpu_only = access.gpu_only;
     crate::rpc_model::configure(access);
     let options = match parse_options(&args) {
         Ok(o) => o,
@@ -334,6 +335,7 @@ pub fn run(args: &[String]) -> i32 {
     if evaluator.is_some() {
         configured.chain.evaluator = evaluator;
     }
+    configured.chain.gpu_only = gpu_only;
     let live = Live::new();
     let log = Arc::new(Log::new(live.clone(), options.color));
     // A full node without a GPU (and without remote verifiers) checks every listed share on the CPU: on a chain whose

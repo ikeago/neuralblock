@@ -64,7 +64,7 @@ impl StateReplay {
         let (mut p, mut pp, mut parent, mut height) = (self.p, self.pp, self.header, self.height);
         for block in &self.blocks {
             height += 1;
-            let (next, _) = params.verify_block(false, block, &parent, height, &p, &pp)?;
+            let (next, _) = params.verify_block(false, false, block, &parent, height, &p, &pp)?;
             pp = p;
             p = Arc::new(next);
             parent = block.header;
@@ -435,7 +435,7 @@ impl ChainState {
         }
         let q = self.tip().header.parent;
         let Some((st, h)) = self.share_round(&q) else { return Vec::new() };
-        let ratio = self.params.share_ratio(st.stacked);
+        let ratio = self.params.share_ratio(st.stacked, h);
         let rflags = self.params.bind_flags(h);
         let mut keyed: Vec<([u8; 32], ShareRecord)> = Vec::new();
         for r in candidates {
@@ -455,7 +455,7 @@ impl ChainState {
         }
         keyed.sort_unstable_by_key(|a| a.0);
         keyed.dedup_by(|a, b| a.0 == b.0);
-        keyed.truncate(self.params.max_listed(tip.stacked));
+        keyed.truncate(self.params.max_listed(tip.stacked, self.height() + 1));
         keyed.into_iter().map(|(_, r)| r).collect()
     }
 
@@ -522,7 +522,7 @@ impl ChainState {
         let st_pp =
             if height >= 1 { self.state_at(height - 1).expect("the parent state is kept") } else { st_p.clone() };
         self.params
-            .verify_block(self.verify_pow, block, &self.tip().header, height + 1, &st_p, &st_pp)
+            .verify_block(self.verify_pow, true, block, &self.tip().header, height + 1, &st_p, &st_pp)
             .map_err(ChainError::Proof)
     }
 
@@ -830,7 +830,7 @@ impl ChainState {
         for h in h0 + 1..=height {
             let (next, _) = self
                 .params
-                .verify_block(false, &self.blocks[h as usize], &self.blocks[h as usize - 1].header, h, &p, &pp)
+                .verify_block(false, false, &self.blocks[h as usize], &self.blocks[h as usize - 1].header, h, &p, &pp)
                 .map_err(ChainError::Proof)?;
             pp = p;
             p = Arc::new(next);

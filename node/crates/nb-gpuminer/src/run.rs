@@ -144,9 +144,9 @@ fn parse(args: &[String]) -> Result<Args, ()> {
 }
 
 /// Self-tests the selected devices in parallel: the usable ones, in device order, and the number refused.
-fn prepare_all(selected: &[DeviceInfo], cfg: &Config) -> (Vec<Arc<Device>>, usize) {
+fn prepare_all(selected: &[DeviceInfo], cfg: &Config, self_test: bool) -> (Vec<Arc<Device>>, usize) {
     let results: Vec<Result<(Device, String), String>> = std::thread::scope(|s| {
-        let handles: Vec<_> = selected.iter().map(|d| s.spawn(move || prepare(d, cfg))).collect();
+        let handles: Vec<_> = selected.iter().map(|d| s.spawn(move || prepare(d, cfg, self_test))).collect();
         handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("the self-test panicked".into()))).collect()
     });
     let (mut usable, mut refused) = (Vec::new(), 0);
@@ -187,7 +187,7 @@ pub fn run(args: &[String]) -> i32 {
     if EMULATED {
         println!("nb-miner-gpu: host emulation of the device path (a test build: slow)");
     }
-    let (usable, refused) = prepare_all(&selected, &a.cfg);
+    let (usable, refused) = prepare_all(&selected, &a.cfg, a.selftest);
     if a.selftest {
         return if refused == 0 { 0 } else { 1 };
     }
@@ -218,7 +218,7 @@ pub fn run(args: &[String]) -> i32 {
     let verify: Option<Arc<dyn nb_pow::neuralhash::eval::Evaluator>> =
         // The verifier leaves the miner's own reserve free (`--reserve-mib`), not a fixed 512 MB: its resident rounds
         // (a model, a bound sum and a running sum each) otherwise took the device's last memory from other users.
-        match selected.first().map(|info| nb_pow::cuda::GpuEvaluator::new(info, None, 8, a.cfg.reserve, 64)) {
+        match selected.first().map(|info| nb_pow::cuda::GpuEvaluator::new(info, None, 8, a.cfg.reserve, 64, a.selftest)) {
             Some(Ok(ev)) => Some(Arc::new(ev)),
             Some(Err(e)) => {
                 eprintln!("nb-miner-gpu: verification unavailable, mining only: {e}");
