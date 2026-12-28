@@ -582,16 +582,23 @@ impl Workspace {
     /// the largest `hmax` of the attempts added or subtracted, and the `res_e` of their state (`None` when empty).
     pub fn sum_read(&mut self) -> Result<GradSum, String> {
         let tensors = self.profile.tensors();
-        let mut bufs: Vec<Vec<i64>> = tensors.iter().map(|t| vec![0i64; t.len()]).collect();
-        let ptrs: Vec<*mut i64> = bufs.iter_mut().map(|b| b.as_mut_ptr()).collect();
         let mut touched = vec![0u8; tensors.len()];
         let (mut hmax, mut res_e) = (0i64, 0 as c_int);
-        // SAFETY: one array per tensor of the tensor's length and one flag per tensor, alive for the call.
-        let n = unsafe { nbg_sum_read(self.raw, ptrs.as_ptr(), touched.as_mut_ptr(), &mut hmax, &mut res_e) };
+        // SAFETY: null output requests metadata only. We exclusively borrow this
+        // workspace throughout both calls, so the running sum cannot change.
+        let n = unsafe { nbg_sum_read(self.raw, std::ptr::null(), touched.as_mut_ptr(), &mut hmax, &mut res_e) };
         if n < 0 {
+            return Err("reading the running sum metadata failed".into());
+        }
+        let mut sums: Vec<Option<Vec<i64>>> =
+            tensors.iter().zip(&touched).map(|(t, &used)| (used != 0).then(|| vec![0; t.len()])).collect();
+        let ptrs: Vec<*mut i64> =
+            sums.iter_mut().map(|v| v.as_mut().map_or(std::ptr::null_mut(), Vec::as_mut_ptr)).collect();
+        // SAFETY: a full-size live buffer for each touched tensor; null skips the rest.
+        let copied = unsafe { nbg_sum_read(self.raw, ptrs.as_ptr(), std::ptr::null_mut(), &mut hmax, &mut res_e) };
+        if copied != n {
             return Err("reading the running sum failed".into());
         }
-        let sums: Vec<Option<Vec<i64>>> = bufs.into_iter().zip(&touched).map(|(b, &t)| (t != 0).then_some(b)).collect();
         let any = sums.iter().any(Option::is_some);
         Ok(GradSum::from_parts(sums, n as usize, hmax, any.then_some(res_e)))
     }

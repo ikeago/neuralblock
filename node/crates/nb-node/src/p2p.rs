@@ -209,6 +209,12 @@ impl PeerSet {
         self.peers.lock().expect("peer lock").values().any(|e| e.info.address == text)
     }
 
+    /// A pending session occupies a slot but cannot yet serve as a connected seed.
+    pub(crate) fn has_handshake(&self, addr: &SocketAddr) -> bool {
+        let text = addr.to_string();
+        self.peers.lock().expect("peer lock").values().any(|e| e.info.handshake && e.info.address == text)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -729,6 +735,29 @@ fn send_getblocks(node: &Node, writer: &Arc<Outbox>) {
     }
 }
 
+fn is_read_timeout(kind: io::ErrorKind) -> bool {
+    matches!(kind, io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+}
+
+// An idle read is a keepalive opportunity only after the handshake. During
+// negotiation the same socket timeout means the handshake ran out of time.
+fn session_read(result: io::Result<Option<Message>>, established: bool) -> Result<Option<Message>, &'static str> {
+    match result {
+        Ok(Some(message)) => Ok(Some(message)),
+        Ok(None) => Err("peer closed connection"),
+        Err(e) if is_read_timeout(e.kind()) => {
+            if established {
+                Ok(None)
+            } else {
+                Err("timeout")
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::ConnectionReset => Err("connection reset"),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => Err("invalid or incomplete message"),
+        Err(_) => Err("read failed"),
+    }
+}
+
 fn serve_peer(node: Node, mut stream: TcpStream, inbound: bool, probe: bool, block_only: bool, peer_addr: SocketAddr) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
@@ -787,41 +816,69 @@ fn serve_peer(node: Node, mut stream: TcpStream, inbound: bool, probe: bool, blo
     // this one included, whose replies this thread must keep reading meanwhile.
     let ledger_blocks = node.is_ledger().then(|| ledger_block_worker(node.clone(), writer.clone(), peer_id, peer_addr));
     // A full node checks blocks and share records on a worker per session, for the same reason.
-    let checks = (!node.is_ledger()).then(|| check_worker(node.clone(), writer.clone(), peer_id, peer_addr));
+    let checks = (!node.is_ledger()).then(|| check_worker(node.clone(), writer.clone(), peer_id, peer_addr, inbound));
     // And evidence on one worker per session with a bounded queue (its check may fetch chunks through this session).
     let ledger_evidence =
         node.is_ledger().then(|| ledger_evidence_worker(node.clone(), writer.clone(), peer_id, peer_addr));
+    let report = |received_version: bool, reason: &str| {
+        if !inbound && !probe {
+            let stage = if received_version { "verack" } else { "version" };
+            eprintln!("nb-node: outbound peer {peer_id} handshake failed waiting for {stage} ({reason})");
+        }
+    };
     'session: loop {
         if !handshake_done && opened.elapsed() > HANDSHAKE_TIMEOUT {
+            report(their_version.is_some(), "timeout");
             break;
         }
-        let message = match read_message(&mut stream, magic) {
+        let read = read_message(&mut stream, magic);
+        if !ping_unanswered && matches!(&read, Err(e) if is_read_timeout(e.kind())) {
+            node.fraud_tick();
+        }
+        let message = match session_read(read, handshake_done) {
             Ok(Some(m)) => {
                 ping_unanswered = false;
                 m
             }
-            Ok(None) => break,
             // Idle for 60 s: keep-alive ping; idle for 60 s more: disconnect.
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {
+            Ok(None) => {
                 if ping_unanswered {
                     break;
                 }
                 ping_unanswered = true;
-                node.fraud_tick();
                 if let Ok(frame) = encode_message(magic, CMD_PING, &0u64.to_le_bytes()) {
                     let _ = write_all(&writer, &frame);
                 }
                 continue;
             }
-            Err(_) => break,
+            Err(reason) => {
+                if !handshake_done {
+                    report(their_version.is_some(), reason);
+                }
+                break;
+            }
         };
         match message.command.as_str() {
             CMD_VERSION => {
-                let Ok(v) = VersionMsg::decode(&message.payload) else { break };
-                if v.genesis != node.chain_id()
-                    || v.protocol != node.network().protocol_version
-                    || v.nonce == node.nonce()
-                {
+                let Ok(v) = VersionMsg::decode(&message.payload) else {
+                    if !handshake_done {
+                        report(false, "invalid version message");
+                    }
+                    break;
+                };
+                let mismatch = if v.genesis != node.chain_id() {
+                    Some("chain mismatch")
+                } else if v.protocol != node.network().protocol_version {
+                    Some("protocol mismatch")
+                } else if v.nonce == node.nonce() {
+                    Some("self-connection")
+                } else {
+                    None
+                };
+                if let Some(reason) = mismatch {
+                    if !handshake_done {
+                        report(false, reason);
+                    }
                     break;
                 }
                 if inbound && v.port != 0 {
@@ -1218,6 +1275,37 @@ enum Check {
     },
 }
 
+// Optional policy for one operator-controlled loopback relay. A peer's advertised
+// height alone never selects the extra budget. Invalid or absent settings opt out.
+fn catchup_rate(inbound: bool, peer: SocketAddr, relay: &str, rate: &str) -> Option<std::num::NonZeroU32> {
+    if inbound || !peer.ip().is_loopback() || relay.parse::<SocketAddr>().ok()? != peer {
+        return None;
+    }
+    rate.parse().ok()
+}
+
+fn historical_extension(parent_is_tip: bool, remote: u32, local: u32) -> bool {
+    parent_is_tip && remote.saturating_sub(local) > 5
+}
+
+#[test]
+fn catchup_scope() {
+    let relay = "127.0.0.1:12345";
+    let addr = relay.parse().unwrap();
+    assert_eq!(catchup_rate(false, addr, relay, "50").unwrap().get(), 50);
+    assert!(catchup_rate(true, addr, relay, "50").is_none());
+    assert!(catchup_rate(false, addr, "", "50").is_none());
+    assert!(catchup_rate(false, addr, relay, "0").is_none());
+    assert!(catchup_rate(false, addr, relay, "").is_none());
+    assert!(catchup_rate(false, addr, "127.0.0.1:12346", "50").is_none());
+    let public = "192.0.2.1:12345";
+    assert!(catchup_rate(false, public.parse().unwrap(), public, "50").is_none());
+    assert!(historical_extension(true, 16, 10));
+    assert!(!historical_extension(true, 15, 10));
+    assert!(!historical_extension(true, 1, 10));
+    assert!(!historical_extension(false, 16, 10));
+}
+
 /// A full node's block and share checks for one session, in arrival order on one thread, under the session's budget
 /// (`PEER_ATTEMPT_BUDGET` per window): the outcome is handled as it was on the session thread (relay, ban, `getblocks`
 /// after a batch or an orphan). A ban ends the session through its writer.
@@ -1226,9 +1314,17 @@ fn check_worker(
     writer: Arc<Outbox>,
     peer_id: u64,
     peer_addr: SocketAddr,
+    inbound: bool,
 ) -> std::sync::mpsc::SyncSender<Check> {
     let (tx, rx) = std::sync::mpsc::sync_channel::<Check>(CHECK_QUEUE);
     thread::spawn(move || {
+        let mut history = catchup_rate(
+            inbound,
+            peer_addr,
+            &std::env::var("NB_CATCHUP_RELAY").unwrap_or_default(),
+            &std::env::var("NB_CATCHUP_ATTEMPTS_PER_SEC").unwrap_or_default(),
+        )
+        .map(|rate| TokenBucket::new(rate, Instant::now()));
         let mut budget = TokenBucket::per_window(node.peer_budget(), crate::budget::BUDGET_WINDOW, Instant::now());
         // The tip of this node when it last answered a block without a known parent.
         let mut orphan_tip: Option<[u8; 32]> = None;
@@ -1244,7 +1340,17 @@ fn check_worker(
             match job {
                 Check::Block { block, solicited, in_batch, full_peer } => {
                     let mut ask_more = false;
-                    match node.accept_block_from(block, Some(&mut budget)) {
+                    let bucket = history
+                        .as_mut()
+                        .filter(|_| {
+                            historical_extension(
+                                block.header.parent == node.tip_id(),
+                                node.peers.height_of(peer_id),
+                                node.height(),
+                            )
+                        })
+                        .unwrap_or(&mut budget);
+                    match node.accept_block_from(block, Some(bucket)) {
                         Ok(BlockOutcome::Connected { .. }) | Ok(BlockOutcome::Reorged { .. }) => {
                             let height = node.height();
                             node.peers.update(peer_id, |info| info.height = info.height.max(height));

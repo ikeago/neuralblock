@@ -871,7 +871,8 @@ impl BindAssembler {
         if p != self.root || self.next != self.n {
             return Err(FrameError::BadShape("bound sum incomplete".into()));
         }
-        let sum = BoundSum::from_entries(self.n, &std::mem::take(&mut self.entries)).map_err(FrameError::BadShape)?;
+        let sum =
+            BoundSum::from_owned_entries(self.n, std::mem::take(&mut self.entries)).map_err(FrameError::BadShape)?;
         if sum.root() != self.root {
             return Err(FrameError::BadShape("bound sum does not match its root".into()));
         }
