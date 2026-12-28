@@ -967,7 +967,8 @@ impl ChainParams {
             };
             let mut step = || m.step_capped(sum, st.steps, 1, self.max_delta_bytes);
             let (b, r) = std::thread::scope(|scope| {
-                if (cfg!(test) || profile.active_params() > 1_000_000)
+                if std::env::var_os("NB_LOW_RAM").as_deref() != Some(std::ffi::OsStr::new("1"))
+                    && (cfg!(test) || profile.active_params() > 1_000_000)
                     && let Ok(t) = std::thread::Builder::new().name("nb-bound".into()).spawn_scoped(scope, bind)
                 {
                     step();
