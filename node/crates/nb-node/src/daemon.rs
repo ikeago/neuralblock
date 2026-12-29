@@ -647,6 +647,8 @@ fn serve_miner(mut stream: TcpStream, node: Node, log: Arc<Log>, live: Arc<Live>
     }
     let mut buf: Vec<u8> = Vec::new();
     let mut tmp = [0u8; 8192];
+    let mut receipts = false;
+    let mut sequence = 0u64;
     'read: loop {
         let n = match stream.read(&mut tmp) {
             Ok(0) => break,
@@ -663,6 +665,7 @@ fn serve_miner(mut stream: TcpStream, node: Node, log: Arc<Log>, live: Arc<Live>
                     match msg_type {
                         MSG_HELLO => {
                             if let Ok(h) = Hello::decode(&payload) {
+                                receipts = h.name == frames::RECEIPT_CLIENT;
                                 log.miner_named(&h.name, h.version);
                                 if h.version < frames::PROTOCOL_VERSION {
                                     eprintln!(
@@ -727,7 +730,18 @@ fn serve_miner(mut stream: TcpStream, node: Node, log: Arc<Log>, live: Arc<Live>
                         },
                         MSG_SHARE => {
                             if let Ok(share) = ShareMsg::decode(&payload) {
-                                let _ = node.accept_share(share.id, &share.extranonce, share.time, share.nonce);
+                                let result = node.accept_share(share.id, &share.extranonce, share.time, share.nonce);
+                                if receipts {
+                                    sequence += 1;
+                                    let code = match result {
+                                        Ok(true) => 1,
+                                        Ok(false) => 2,
+                                        Err(_) => 3,
+                                    };
+                                    if send(&writer, &frames::receipt(sequence, code, &share)).is_err() {
+                                        break 'read;
+                                    }
+                                }
                             }
                         }
                         MSG_SUBMIT => {
