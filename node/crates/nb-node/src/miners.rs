@@ -105,12 +105,25 @@ impl FramesCache {
             let d = nb_work::frames::Delta::of(&p.model, &p.stepped, p.steps);
             let mut v = Vec::new();
             nb_work::frames::delta_frames_into(&d, &mut v);
-            *self.next_delta.lock().unwrap_or_else(|e| e.into_inner()) = Some(((d.from, d.to, d.hprime), Arc::new(v)));
+            // Preserve the prior prepared update until its delayed delivery.
+            // Same lock order as delta(), and still only two retained delta entries.
+            let key = (d.from, d.to, d.hprime);
+            let mut current = self.delta.lock().unwrap_or_else(|e| e.into_inner());
+            let mut next = self.next_delta.lock().unwrap_or_else(|e| e.into_inner());
+            if next.as_ref().is_some_and(|(old, _)| *old != key) {
+                *current = next.take();
+            }
+            *next = Some((key, Arc::new(v)));
         }
         if p.bind_next.root != [0; 32] && p.bind_next.root != p.bind.root {
             let mut v = Vec::new();
             nb_work::frames::bind_frames_into(&p.bsum_next, &mut v);
-            *self.next_bind.lock().unwrap_or_else(|e| e.into_inner()) = Some((p.bind_next.root, Arc::new(v)));
+            let mut current = self.bind.lock().unwrap_or_else(|e| e.into_inner());
+            let mut next = self.next_bind.lock().unwrap_or_else(|e| e.into_inner());
+            if next.as_ref().is_some_and(|(old, _)| *old != p.bind_next.root) {
+                *current = next.take();
+            }
+            *next = Some((p.bind_next.root, Arc::new(v)));
         }
     }
 
@@ -452,4 +465,40 @@ fn prepared_payload_is_identical_to_on_demand_encoding() {
     assert_eq!(warm.delta(&st, to), cold.delta(&st, to));
     assert_eq!(warm.bind(&st.bsum_next, st.bind_next.root), cold.bind(&st.bsum_next, st.bind_next.root));
     assert_eq!(warm.bind(&st.bsum, st.bind.root), cold.bind(&st.bsum, st.bind.root));
+}
+
+#[test]
+fn preparing_following_tip_preserves_pending_delivery_bytes() {
+    use nb_chain::demo;
+    let mut state = demo::regtest_state(demo::regtest_params_no_growth(1790000000));
+    let mut pending = vec![];
+    for _ in 0..3 {
+        let (b, more) = demo::mine(&state, 0, vec![], state.valid_shares(pending), 600, 3);
+        state.connect_block(&b).unwrap();
+        pending = more;
+    }
+    let previous = state.tip_state();
+    let warm = FramesCache::default();
+    warm.prepare(&previous);
+    let prepared_delta = warm.next_delta.lock().unwrap().as_ref().unwrap().1.clone();
+    let prepared_bind = warm.next_bind.lock().unwrap().as_ref().unwrap().1.clone();
+    let (b, _) = demo::mine(&state, 0, vec![], state.valid_shares(pending), 600, 3);
+    state.connect_block(&b).unwrap();
+    let following = state.tip_state();
+    warm.prepare(&following);
+    let delivered_delta = warm.delta(&previous, previous.stepped.weights_id());
+    let delivered_bind = warm.bind(&previous.bsum_next, previous.bind_next.root);
+    assert!(Arc::ptr_eq(&prepared_delta, &delivered_delta), "must reuse prior encoded delta");
+    assert!(Arc::ptr_eq(&prepared_bind, &delivered_bind), "must reuse prior encoded bind");
+    let cold = FramesCache::default();
+    assert_eq!(delivered_delta, cold.delta(&previous, previous.stepped.weights_id()));
+    assert_eq!(delivered_bind, cold.bind(&previous.bsum_next, previous.bind_next.root));
+    assert_eq!(
+        warm.delta(&following, following.stepped.weights_id()),
+        cold.delta(&following, following.stepped.weights_id())
+    );
+    assert_eq!(
+        warm.bind(&following.bsum_next, following.bind_next.root),
+        cold.bind(&following.bsum_next, following.bind_next.root)
+    );
 }
