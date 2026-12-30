@@ -805,6 +805,7 @@ fn serve_peer(node: Node, mut stream: TcpStream, inbound: bool, probe: bool, blo
     let mut header_tip: Option<([u8; 32], u32)> = None;
     let mut asked_headers: Option<Instant> = None;
     let mut their_version: Option<VersionMsg> = None;
+    let mut offered = false;
     // `PEER_ATTEMPT_BUDGET` per 600 s window (the node rules), not per second.
     let mut budget = TokenBucket::per_window(node.peer_budget(), crate::budget::BUDGET_WINDOW, Instant::now());
     // True from a keep-alive ping until the next message of any kind.
@@ -987,6 +988,22 @@ fn serve_peer(node: Node, mut stream: TcpStream, inbound: bool, probe: bool, blo
                 if let Ok(frame) = encode_message(magic, CMD_INV, &inv_payload(&entries)) {
                     let _ = write_all(&writer, &frame);
                 }
+                // The first locator ID is the peer's tip. Only offer to a handshaken
+                // full peer on exactly this chain. Never send in response to a probe.
+                if !offered
+                    && handshake_done
+                    && !probe
+                    && full_peer
+                    && !block_only
+                    && !node.is_ledger()
+                    && node.verify_pow
+                    && std::env::var("NB_SHARE_BACKFILL").as_deref() == Ok("1")
+                    && let Some(tip) = locator.first()
+                    && *tip == node.tip_id()
+                {
+                    offered = true;
+                    node.offer_current_shares(*tip, &writer);
+                }
             }
             CMD_INV => {
                 let Ok(entries) = parse_inv(&message.payload) else { break };
@@ -1089,11 +1106,14 @@ fn serve_peer(node: Node, mut stream: TcpStream, inbound: bool, probe: bool, blo
             }
             CMD_SHARES => {
                 let Ok((parent, records)) = parse_shares(&message.payload) else { break };
-                // Replayed on the worker too, in arrival order with the blocks and under the same budget. A full
-                // queue drops the records (the peer relays them again, and a block brings the ones it lists).
+                // Keep the reader nonblocking. A full queue can lose a one-time relay.
                 if let Some(tx) = &checks {
+                    let count = records.len() as u64;
                     match tx.try_send(Check::Shares { parent, records }) {
-                        Ok(()) | Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                        Ok(()) => {}
+                        Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                            node.replay.lock().expect("replay lock").stats.queue_drops += count;
+                        }
                         Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break 'session,
                     }
                 } else if let Err(NodeError::BadProof(_)) =
@@ -1386,10 +1406,23 @@ fn check_worker(
                     }
                 }
                 Check::Shares { parent, records } => {
-                    // A record with a ticket above the share target is as bad as a block with an invalid share.
-                    if let Err(NodeError::BadProof(_)) =
-                        node.accept_peer_shares(parent, &records, Some(&mut budget), Some(peer_id))
+                    // Another connection may be checking this exact parent. Never
+                    // wait on unknown parents, or on the socket reader.
+                    let awaiting = node.lock_inner().state.share_round(&parent).is_none();
+                    if awaiting {
+                        node.verifying.wait_parent(&parent, Duration::from_secs(5));
+                        if node.lock_inner().state.share_round(&parent).is_none() {
+                            node.replay.lock().expect("replay lock").stats.wrong_round += records.len() as u64;
+                            continue;
+                        }
+                    }
+                    let result = node.accept_peer_shares(parent, &records, Some(&mut budget), Some(peer_id));
+                    if let Ok(n) = &result
+                        && awaiting
                     {
+                        node.replay.lock().expect("replay lock").stats.parent_recovered += *n as u64;
+                    }
+                    if let Err(NodeError::BadProof(_)) = result {
                         node.bans.ban(peer_addr.ip());
                         writer.finish();
                         return;
@@ -1644,3 +1677,66 @@ impl Drop for Ending {
 
 #[cfg(test)]
 mod tests;
+
+impl Node {
+    // One offer per session, at most eight per minute across the node. Use
+    // ordinary shares so existing receivers keep their usual checks and budget.
+    fn offer_current_shares(&self, tip: [u8; 32], writer: &Arc<Outbox>) {
+        {
+            let mut book = self.replay.lock().expect("replay lock");
+            while book.fills.front().is_some_and(|t| t.elapsed() >= Duration::from_secs(60)) {
+                book.fills.pop_front();
+            }
+            if book.fills.len() >= 8 {
+                return;
+            }
+            book.fills.push_back(Instant::now());
+        }
+        let cap = (self.peer_budget().get() as usize / 4).min(1024);
+        let params = &self.network.chain;
+        for (parent, records) in self.held_rounds() {
+            let (state, h) = {
+                let inner = self.lock_inner();
+                if inner.state.tip_id() != tip {
+                    return;
+                }
+                let Some(pair) = inner.state.share_round(&parent) else { continue };
+                pair
+            };
+            let mut send = Vec::new();
+            let mut bits = BTreeMap::new();
+            for r in records {
+                if send.len() >= cap / 2 {
+                    break;
+                }
+                if r.rflags != params.bind_flags(h) {
+                    continue;
+                }
+                let Some(b) = *bits.entry(r.lane).or_insert_with(|| params.lane_bits(&state, r.lane as usize).ok())
+                else {
+                    continue;
+                };
+                let key = r.key(parent, b);
+                let v = self.replay.lock().expect("replay lock").get(&parent, &key);
+                if v.is_some_and(|v| v.valid && v.lane == r.lane && v.hmax.is_some()) {
+                    send.push(r);
+                }
+            }
+            drop(state);
+            send.sort_unstable();
+            send.dedup();
+            for batch in send.chunks(64) {
+                if self.tip_id() != tip {
+                    return;
+                }
+                let Ok(frame) = shares_frame(self.network.magic, &parent, batch) else {
+                    return;
+                };
+                if writer.relay(&frame.into()).is_err() {
+                    return;
+                }
+                self.replay.lock().expect("replay lock").stats.backfill_queued += batch.len() as u64;
+            }
+        }
+    }
+}

@@ -237,3 +237,75 @@ fn a_peer_that_relays_a_record_above_the_share_target_is_banned() {
     let _ = std::fs::remove_dir_all(&dir_a);
     let _ = std::fs::remove_dir_all(&dir_b);
 }
+
+#[test]
+fn reconnect_fills_missing_verified_shares_only() {
+    let da = temp_dir("backfill-sender");
+    let db = temp_dir("backfill-recipient");
+    let (a, b) = (open(&da), open(&db));
+    let ds = a.network().chain.dataset(false, 1, 0, 1).clone();
+    let id = a.make_job([0x41; 32], 0, now()).unwrap();
+    let (m, j) = work_of(&a, id);
+    let (nonces, winner) = scan(&m, &j, &ds, 6);
+    let records: Vec<_> = nonces.iter().map(|&n| record_of(&j, n)).collect();
+    for &n in &nonces {
+        assert_eq!(a.accept_share(id, &ex0(&j), j.time_start, n), Ok(true));
+    }
+    assert_eq!(a.accept_submit(id, &ex0(&j), j.time_start, winner), Ok(1));
+    b.accept_block(a.block_at(1).unwrap()).unwrap();
+    assert_eq!(a.tip_id(), b.tip_id());
+    b.accept_peer_shares(j.parent, &records[..2], None, None).unwrap();
+    let mut invalid = records[0];
+    invalid.rflags ^= 1;
+    nb_node::roundsfile::save(&da, &[(j.parent, vec![invalid])]);
+    assert_eq!(a.restore_rounds(), 1);
+    let listen = a.start_p2p("127.0.0.1:0".parse().unwrap()).unwrap();
+    b.connect_peer(listen.addr).unwrap();
+    assert!(wait_for(|| b.peer_info().iter().any(|p| p.handshake), 10));
+    let enabled = std::env::var("NB_SHARE_BACKFILL").as_deref() == Ok("1");
+    let filled = wait_for(|| b.held_share_records(&j.parent, &records) == Some(6), if enabled { 8 } else { 1 });
+    eprintln!("expected enabled={enabled}, receiver held {:?} of 6", b.held_share_records(&j.parent, &records));
+    assert_eq!(filled, enabled);
+    assert_eq!(b.held_share_records(&j.parent, &[invalid]), Some(0));
+    assert_eq!(
+        b.replay_stats().get("relayattempts").and_then(nb_json::Value::as_i64),
+        Some(if enabled { 6 } else { 2 })
+    );
+    assert!(b.peer_info().iter().any(|p| p.handshake));
+    drop((listen, a, b));
+    let _ = std::fs::remove_dir_all(da);
+    let _ = std::fs::remove_dir_all(db);
+}
+
+#[test]
+fn only_matching_full_peer_gets_one_offer() {
+    use common::wire;
+    use std::time::Duration;
+    let d = temp_dir("offer-scope");
+    let node = open(&d);
+    let ds = node.network().chain.dataset(false, 1, 0, 1).clone();
+    let id = node.make_job([0x41; 32], 0, now()).unwrap();
+    let (model, j) = work_of(&node, id);
+    let (nonces, winner) = scan(&model, &j, &ds, 3);
+    for n in nonces {
+        assert_eq!(node.accept_share(id, &ex0(&j), j.time_start, n), Ok(true));
+    }
+    assert_eq!(node.accept_submit(id, &ex0(&j), j.time_start, winner), Ok(1));
+    let listen = node.start_p2p("127.0.0.1:0".parse().unwrap()).unwrap();
+    let enabled = std::env::var("NB_SHARE_BACKFILL").as_deref() == Ok("1");
+    for (services, tip, allowed) in
+        [(0, node.tip_id(), false), (3, node.tip_id(), false), (1, [42; 32], false), (1, node.tip_id(), true)]
+    {
+        let mut sock = wire::connect(&node, listen.addr, services, 1);
+        let mut locator = vec![1];
+        locator.extend_from_slice(&tip);
+        for _ in 0..3 {
+            assert!(wire::send(&mut sock, &node, "getblocks", &locator));
+        }
+        let cmds = wire::commands_within(&mut sock, Duration::from_millis(500));
+        assert_eq!(cmds.iter().filter(|s| *s == "inv").count(), 3);
+        assert_eq!(cmds.iter().filter(|s| *s == "shares").count(), usize::from(allowed && enabled));
+    }
+    drop((listen, node));
+    let _ = std::fs::remove_dir_all(d);
+}
