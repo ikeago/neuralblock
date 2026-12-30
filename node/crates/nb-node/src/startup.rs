@@ -13,7 +13,6 @@ use std::fs;
 use std::io::{BufReader, BufWriter};
 use std::path::Path;
 use std::sync::Mutex;
-#[cfg(unix)]
 use std::sync::atomic::Ordering;
 
 use nb_chain::Block;
@@ -252,6 +251,15 @@ pub(crate) fn write_state(dir: &Path, state: &ChainState) {
     }
 }
 
+/// Writes a snapshot at the current tip, checkpoint height or not (save-on-shutdown): the next start loads the tip
+/// directly and replays nothing. The write rotates the previous checkpoint-aligned snapshot to `state.prev.dat`, so
+/// if this tip snapshot ever fails to load the start falls back to it (at most one checkpoint interval of replay).
+pub(crate) fn write_state_tip(dir: &Path, state: &ChainState) {
+    if let Ok(snap) = state.snapshot_tip() {
+        write_snapshot_file(dir, &snap, snapshot_order());
+    }
+}
+
 /// Writes a taken snapshot (order number `order`, from `snapshot_order` when it was taken) as the state file. One write
 /// at a time; a snapshot taken before the last one written is dropped. The files rotate: the newest is `state.dat`, the
 /// one it replaces `state.prev.dat`, and `state.deep.dat` keeps one at least `MAX_DEEP_REORG` blocks below. Files at or
@@ -302,13 +310,35 @@ pub(crate) fn write_snapshot_file(dir: &Path, snap: &nb_chain::state::Snapshot, 
     }
 }
 
+// One background snapshot at most, including jobs waiting on the file lock.
+// The normal synchronous path provides backpressure if storage falls behind.
+static SNAPSHOT_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct SnapshotSlot;
+impl SnapshotSlot {
+    fn acquire() -> Option<Self> {
+        SNAPSHOT_BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok().map(|_| Self)
+    }
+}
+impl Drop for SnapshotSlot {
+    fn drop(&mut self) {
+        SNAPSHOT_BUSY.store(false, Ordering::Release);
+    }
+}
+
+#[test]
+fn snapshot_slot_is_exclusive_and_reusable() {
+    let first = SnapshotSlot::acquire().unwrap();
+    assert!(SnapshotSlot::acquire().is_none());
+    drop(first);
+    assert!(SnapshotSlot::acquire().is_some());
+}
+
 /// Writes the state file when the block just connected at `height` is a checkpoint and is still the tip (a block that
 /// connected in between moves the next write to the next checkpoint). The snapshot is taken under the node lock, so the
-/// file holds exactly the checkpoint's state, and written on the calling thread after the lock is released (at S6 the
-/// write takes seconds once every 12 blocks).
+/// file holds exactly the checkpoint's state, and written after the lock is released. Only normal catch-up writes may run in the background.
 /// `always` is kept for the callers after a reorganisation; the height rule decides.
 pub(crate) fn save_state(node: &Node, height: u32, always: bool) {
-    let _ = always;
     if height == 0 || !height.is_multiple_of(node.network.chain.checkpoint_every) {
         return;
     }
@@ -322,7 +352,23 @@ pub(crate) fn save_state(node: &Node, height: u32, always: bool) {
         (inner.store.dir().to_path_buf(), inner.state.snapshot().map(|s| (s, snapshot_order())))
     };
     if let Ok((snap, order)) = snap {
-        write_snapshot_file(&dir, &snap, order);
+        if !always
+            && std::env::var("NB_BACKGROUND_CHECKPOINT").as_deref() == Ok("1")
+            && node.peers.best_peer_height().saturating_sub(height) > 5
+            && let Some(slot) = SnapshotSlot::acquire()
+        {
+            // Order was assigned under the chain lock. WRITING also serializes
+            // shutdown and reorg saves and drops any superseded snapshot.
+            crate::mem::on_worker(
+                "snapshot",
+                Box::new(move || {
+                    let _slot = slot;
+                    write_snapshot_file(&dir, &snap, order);
+                }),
+            );
+        } else {
+            write_snapshot_file(&dir, &snap, order);
+        }
     }
 }
 
@@ -330,10 +376,11 @@ pub(crate) fn save_state(node: &Node, height: u32, always: bool) {
 #[cfg(unix)]
 static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// On Unix, a stop asked with SIGTERM or SIGINT ends the process once no block is being connected, after writing the
-/// state file when the tip is a checkpoint height. The handler only sets a flag; a thread reads it, takes the node
-/// lock, which keeps any later block out, and ends the process. The next start replays the blocks after the last
-/// checkpoint (fewer than 12).
+/// On Unix, a stop asked with SIGTERM or SIGINT ends the process once no block is being connected, after writing a
+/// snapshot at the current tip (checkpoint height or not, `write_state_tip`), so the next start loads the tip and
+/// replays nothing (2026-12-27). The handler only sets a flag; a thread reads it, takes the node lock, which keeps any
+/// later block out, and ends the process. A stop that cannot take the lock (a stuck check) or a SIGKILL skips the
+/// save, and the start then replays from the last periodic checkpoint as before.
 #[cfg(unix)]
 pub(crate) fn save_on_stop(node: &Node) {
     const SIGINT: i32 = 2;
@@ -359,7 +406,12 @@ pub(crate) fn save_on_stop(node: &Node) {
         let anchors: Vec<std::net::SocketAddr> = node.peers.outbound().into_iter().map(|(addr, _)| addr).collect();
         node.address_book().save_anchors(&anchors);
         let inner = node.lock_inner();
-        write_state(inner.store.dir(), &inner.state);
+        // A periodic write can still be running even between checkpoint heights.
+        // It owns its data and never needs the chain lock.
+        while SNAPSHOT_BUSY.load(Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        write_state_tip(inner.store.dir(), &inner.state);
         std::process::exit(0);
     });
 }

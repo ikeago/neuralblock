@@ -141,11 +141,18 @@ impl Device {
     }
 }
 
-/// Self-tests every kernel path of `info` and returns the device, with a line for the log, or why it is refused.
-pub fn prepare(info: &DeviceInfo, cfg: &Config) -> Result<(Device, String), String> {
-    let times = cuda::selftest_device(info)?;
+/// Prepares `info` for mining and returns the device with a line for the log, or why it is refused. The start-up
+/// self-test of every kernel path runs only when `self_test` is set (opt-in, 2026-12-27 user decision); a normal
+/// start skips it. Winning nonces are re-checked on a second path regardless, so a wrong device result never ships.
+pub fn prepare(info: &DeviceInfo, cfg: &Config, self_test: bool) -> Result<(Device, String), String> {
+    let tested = if self_test {
+        let times = cuda::selftest_device(info)?;
+        let parts: Vec<String> = times.iter().map(|(k, s)| format!("{} {s:.1} s", k.name())).collect();
+        format!("self-test passed ({})", parts.join(", "))
+    } else {
+        "self-test skipped (run --selftest to verify the device)".to_string()
+    };
     let device = Device::new(info.clone(), cfg.clone())?;
-    let tested: Vec<String> = times.iter().map(|(k, s)| format!("{} {s:.1} s", k.name())).collect();
     let second = device.second.map_or_else(
         || match nb_pow::cpu::engine() {
             Some(e) => format!("the CPU engine ({} path)", e.path().name()),
@@ -154,9 +161,8 @@ pub fn prepare(info: &DeviceInfo, cfg: &Config) -> Result<(Device, String), Stri
         |k| format!("the {} path", k.name()),
     );
     let line = format!(
-        "{}: self-test passed ({}); mining on the {} path, winning nonces re-checked on {second}",
+        "{}: {tested}; mining on the {} path, winning nonces re-checked on {second}",
         info.label(),
-        tested.join(", "),
         device.kernel.name()
     );
     Ok((device, line))

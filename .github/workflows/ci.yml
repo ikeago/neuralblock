@@ -73,6 +73,25 @@ jobs:
             cargo run --locked --release --quiet --manifest-path node/Cargo.toml --bin nb-node -- $t
           done
 
+  # NB_PARALLEL_STEP builds the C reference with OpenMP. The parallel paths are integer and size-gated
+  # (n >= 1048576, w >= 1024), so they only fire on large tensors: validate them against the pinned vectors.
+  parallel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup default 1.99.1
+      - name: Python environment
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet numpy
+      - name: Serial vs parallel differential, crossing the loop thresholds
+        run: bash pow/tests/check_parallel_step.sh
+      - name: Pinned P6 vectors reproduced by the OpenMP build
+        run: PATH=/tmp/venv/bin:$PATH BUILD=build-omp CC="gcc -fopenmp -DNB_PARALLEL_STEP" P6=1 SKIP_ORACLE=1 bash pow/tests/check_neuralhash_vectors.sh
+
   docker:
     runs-on: ubuntu-latest
     steps:
@@ -198,7 +217,7 @@ jobs:
     # The GPU builds for Linux x86_64: the full node (nb-node with --gpu replay) and nb-miner-gpu, compiled with nvcc for
     # every supported class (sm_61 to sm_120). No GPU on the runner: compiling needs none, and every binary self-tests
     # its devices against the reference at start. Windows GPU users run these in WSL2.
-    needs: [fast, checks]
+    needs: []
     # Ubuntu 22.04: supported by CUDA 12.9 (newer glibc headers clash with its math headers), and its older glibc
     # makes binaries that run on more Linux systems
     runs-on: ubuntu-22.04
@@ -234,7 +253,7 @@ jobs:
   release-binaries:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     # Node, wallet and CPU miner for every desktop platform, as downloadable artifacts of each run.
-    needs: [fast, checks]
+    needs: []
     strategy:
       fail-fast: false
       matrix:

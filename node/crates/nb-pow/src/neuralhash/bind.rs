@@ -29,8 +29,6 @@ unsafe extern "C" {
     ) -> c_int;
     fn nh_bind_nchunks(p: *const super::NhProfile) -> i64;
     fn nh_bsum_from_entries(b: *mut NhBsum, p: *const super::NhProfile, entries: *const i32, pm: *const i32);
-    fn nh_bsum_alloc(b: *mut NhBsum, n: i64);
-    fn nh_bsum_copy(dst: *mut NhBsum, src: *const NhBsum);
     fn nh_bsum_free(b: *mut NhBsum);
     fn nh_bsum_cbytes(b: *const NhBsum, c: i64, out: *mut u8);
     fn nh_bind_root(b: *const NhBsum, out: *mut u8);
@@ -55,42 +53,42 @@ unsafe extern "C" {
 
 /// A bound sum `Σ*`: the trunk part of a step's exact gradient sum in chunks of `BIND_CHUNK` entries, or the empty
 /// sum (before the chain's first step).
+#[derive(Clone)]
 pub struct BoundSum {
+    storage: std::sync::Arc<SumStorage>,
+}
+
+// One immutable allocation, shared by the verifier and its background auditor.
+// A downloaded Vec keeps its Rust allocator; only C-owned chunks go to nh_bsum_free.
+struct SumStorage {
     raw: Box<NhBsum>,
-    /// `bind_root`, computed once: the sum never changes after construction, and the root hashes every chunk (seconds
-    /// at S6; it was computed again for every job, under the node lock).
+    owner: Option<Vec<i32>>,
     root: std::sync::OnceLock<[u8; 32]>,
 }
 
-// SAFETY: the sum owns its chunk array; it is read-only after construction.
-unsafe impl Send for BoundSum {}
-// SAFETY: as above.
-unsafe impl Sync for BoundSum {}
+// SAFETY: raw.chunk points into owner or uniquely owned C storage, and no method
+// mutates these entries or reallocates the vector after construction.
+unsafe impl Send for SumStorage {}
+// SAFETY: readers see immutable chunks; the cached root uses OnceLock.
+unsafe impl Sync for SumStorage {}
 
-impl Drop for BoundSum {
+impl Drop for SumStorage {
     fn drop(&mut self) {
-        if !self.raw.chunk.is_null() {
-            // SAFETY: the array was allocated by the C reference and is freed once.
+        if self.owner.is_none() && !self.raw.chunk.is_null() {
+            // SAFETY: this is the last Arc and only C-owned chunks reach here.
             unsafe { nh_bsum_free(&mut *self.raw) };
         }
     }
 }
 
-impl Clone for BoundSum {
-    fn clone(&self) -> BoundSum {
-        let mut raw: Box<NhBsum> = zeroed_box();
-        if self.raw.nleaves > 0 {
-            // SAFETY: `self.raw` is a valid sum; `raw` is zeroed and receives a fresh copy.
-            unsafe { nh_bsum_copy(&mut *raw, &*self.raw) };
-        }
-        BoundSum { raw, root: self.root.clone() }
-    }
-}
-
 impl BoundSum {
+    fn shared(raw: Box<NhBsum>, owner: Option<Vec<i32>>) -> Self {
+        Self { storage: std::sync::Arc::new(SumStorage { raw, owner, root: std::sync::OnceLock::new() }) }
+    }
+
     /// The empty sum: `W` is 32 zero bytes and the masks are unchanged.
     pub fn empty() -> BoundSum {
-        BoundSum { raw: zeroed_box(), root: std::sync::OnceLock::new() }
+        Self::shared(zeroed_box(), None)
     }
 
     /// `Σ*` of a step's gradient sum: its trunk tensors' entries, which must each fit an i32 (they do for at most
@@ -112,16 +110,16 @@ impl BoundSum {
         let mut raw: Box<NhBsum> = zeroed_box();
         // SAFETY: `entries` holds every trunk entry of the profile in order; `raw` is zeroed and filled by the call.
         unsafe { nh_bsum_from_entries(&mut *raw, &*profile.raw, entries.as_ptr(), std::ptr::null()) };
-        BoundSum { raw, root: std::sync::OnceLock::new() }
+        Self::shared(raw, None)
     }
 
     /// The chunk entries, `leaves() * BIND_CHUNK` of them (a checkpoint writes them).
     pub fn entries(&self) -> &[i32] {
-        if self.raw.chunk.is_null() {
+        if self.storage.raw.chunk.is_null() {
             return &[];
         }
         // SAFETY: the array holds `nleaves * BIND_CHUNK` entries owned by `self`.
-        unsafe { std::slice::from_raw_parts(self.raw.chunk, self.raw.nleaves as usize * BIND_CHUNK) }
+        unsafe { std::slice::from_raw_parts(self.storage.raw.chunk, self.storage.raw.nleaves as usize * BIND_CHUNK) }
     }
 
     /// A sum of `leaves` chunks from its entries (reading a checkpoint; no signed part).
@@ -130,27 +128,33 @@ impl BoundSum {
         if leaves.checked_mul(BIND_CHUNK as u64) != Some(entries.len() as u64) {
             return Err("bound sum of the wrong size".into());
         }
-        let mut raw: Box<NhBsum> = zeroed_box();
-        // SAFETY: `raw` is zeroed; the call allocates `leaves` chunks.
-        unsafe { nh_bsum_alloc(&mut *raw, leaves as i64) };
-        if leaves > 0 {
-            // SAFETY: the array was just allocated with `entries.len()` entries.
-            unsafe { std::slice::from_raw_parts_mut(raw.chunk, entries.len()) }.copy_from_slice(entries);
+        Self::from_owned_entries(leaves, entries.to_vec())
+    }
+
+    /// Take ownership of an already assembled, unsigned sum without a second full copy.
+    pub fn from_owned_entries(leaves: u64, mut entries: Vec<i32>) -> Result<Self, String> {
+        if leaves.checked_mul(BIND_CHUNK as u64) != Some(entries.len() as u64) {
+            return Err("bound sum of the wrong size".into());
         }
-        Ok(BoundSum { raw, root: std::sync::OnceLock::new() })
+        if leaves == 0 {
+            return Ok(Self::empty());
+        }
+        let n = leaves as i64;
+        let raw = Box::new(NhBsum { n, nleaves: n, chunk: entries.as_mut_ptr() });
+        Ok(Self::shared(raw, Some(entries)))
     }
 
     /// Chunks of the sum (0 for the empty sum).
     pub fn leaves(&self) -> u64 {
-        self.raw.nleaves as u64
+        self.storage.raw.nleaves as u64
     }
 
     /// `bind_root`: 32 zero bytes for the empty sum.
     pub fn root(&self) -> [u8; 32] {
-        *self.root.get_or_init(|| {
+        *self.storage.root.get_or_init(|| {
             let mut out = [0u8; 32];
             // SAFETY: a valid (possibly empty) sum and a 32-byte output.
-            unsafe { nh_bind_root(&*self.raw, out.as_mut_ptr()) };
+            unsafe { nh_bind_root(&*self.storage.raw, out.as_mut_ptr()) };
             out
         })
     }
@@ -162,7 +166,7 @@ impl BoundSum {
         }
         let mut out = vec![0u8; BIND_CHUNK * 4];
         // SAFETY: `c` is a chunk of the sum and `out` holds a whole chunk.
-        unsafe { nh_bsum_cbytes(&*self.raw, c as i64, out.as_mut_ptr()) };
+        unsafe { nh_bsum_cbytes(&*self.storage.raw, c as i64, out.as_mut_ptr()) };
         Some(out)
     }
 
@@ -172,16 +176,16 @@ impl BoundSum {
             return None;
         }
         // SAFETY: a valid sum; a null output asks for the length only.
-        let len = unsafe { nh_bind_proof(&*self.raw, c as i64, std::ptr::null_mut()) };
+        let len = unsafe { nh_bind_proof(&*self.storage.raw, c as i64, std::ptr::null_mut()) };
         let mut out = vec![0u8; len];
         // SAFETY: `out` holds the length just returned.
-        unsafe { nh_bind_proof(&*self.raw, c as i64, out.as_mut_ptr()) };
+        unsafe { nh_bind_proof(&*self.storage.raw, c as i64, out.as_mut_ptr()) };
         Some(out)
     }
 
     /// The C sum (`nh_bsum`), for the device library and the fast CPU engine; valid while `self` lives.
     pub(crate) fn raw_ptr(&self) -> *const c_void {
-        (&*self.raw as *const NhBsum).cast()
+        (&*self.storage.raw as *const NhBsum).cast()
     }
 
     /// The number of chunks of a sum over `profile`'s trunk.
@@ -207,7 +211,7 @@ impl State {
         // SAFETY: `opts` is a valid, writable struct and the profile is alive.
         unsafe { nh_opts_default(&mut *opts, &*self.profile.raw) };
         opts.bind_level = level as c_int;
-        opts.bsum = if level > 0 { (&*bsum.raw as *const NhBsum).cast::<c_void>() } else { std::ptr::null() };
+        opts.bsum = if level > 0 { (&*bsum.storage.raw as *const NhBsum).cast::<c_void>() } else { std::ptr::null() };
         let mut raw: Box<NhResult> = zeroed_box();
         // SAFETY: valid state, dataset, key, options (whose bound sum outlives the call) and a zeroed result.
         let rc = unsafe { nh_attempt_ex(&*self.raw, &ds, key.as_ptr(), lane as c_int, &*opts, &mut *raw) };

@@ -300,6 +300,7 @@ pub fn run(args: &[String]) -> i32 {
             return 1;
         }
     };
+    let gpu_only = access.gpu_only;
     crate::rpc_model::configure(access);
     let options = match parse_options(&args) {
         Ok(o) => o,
@@ -334,6 +335,7 @@ pub fn run(args: &[String]) -> i32 {
     if evaluator.is_some() {
         configured.chain.evaluator = evaluator;
     }
+    configured.chain.gpu_only = gpu_only;
     let live = Live::new();
     let log = Arc::new(Log::new(live.clone(), options.color));
     // A full node without a GPU (and without remote verifiers) checks every listed share on the CPU: on a chain whose
@@ -528,7 +530,7 @@ fn spawn_connector(node: Node, target: String) {
 
 /// Keeps one seed peer dialled: a lost connection is re-dialled, and a dial
 /// that fails (or a connection the peer cap refuses) backs off from 1 s,
-/// doubling to 30 s. The delay resets while the peer is connected. The name is
+/// doubling to 30 s. Only a completed handshake resets the delay. The name is
 /// resolved again at every dial.
 fn spawn_seed_connector(node: Node, target: String) {
     std::thread::spawn(move || {
@@ -540,15 +542,9 @@ fn spawn_seed_connector(node: Node, target: String) {
             if addrs.len() > 1 {
                 node.address_book().learn(&addrs);
             }
-            if addrs.iter().any(|addr| node.is_peer_connected(addr)) {
+            if dial_seed_addresses(&node, &addrs, Duration::from_secs(5)) {
                 delay = Duration::from_secs(1);
                 std::thread::sleep(Duration::from_secs(2));
-                continue;
-            }
-            if addrs
-                .iter()
-                .any(|addr| node.connect_peer(*addr).is_ok() && wait_registered(&node, addr, Duration::from_secs(5)))
-            {
                 continue;
             }
             std::thread::sleep(delay);
@@ -557,16 +553,36 @@ fn spawn_seed_connector(node: Node, target: String) {
     });
 }
 
-/// Waits up to `timeout` for a dialled address to appear in the peer set.
-fn wait_registered(node: &Node, addr: &std::net::SocketAddr, timeout: Duration) -> bool {
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        if node.is_peer_connected(addr) {
+/// TCP registration alone does not make a usable seed. Give each new session a chance
+/// to handshake, then try the next DNS answer. A slow session can still finish in the
+/// background under the normal P2P timeout. Never redial an already registered socket.
+fn dial_seed_addresses(node: &Node, addrs: &[SocketAddr], timeout: Duration) -> bool {
+    if addrs.iter().any(|addr| node.peers.has_handshake(addr)) {
+        return true;
+    }
+    for addr in addrs {
+        if node.is_peer_connected(addr) || node.connect_peer(*addr).is_err() {
+            continue;
+        }
+        if wait_handshake(node, addr, timeout) {
             return true;
         }
-        if std::time::Instant::now() >= deadline {
+    }
+    false
+}
+
+fn wait_handshake(node: &Node, addr: &SocketAddr, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut registered = false;
+    loop {
+        if node.peers.has_handshake(addr) {
+            return true;
+        }
+        let connected = node.is_peer_connected(addr);
+        if (registered && !connected) || std::time::Instant::now() >= deadline {
             return false;
         }
+        registered = connected;
         std::thread::sleep(Duration::from_millis(250));
     }
 }
@@ -631,6 +647,8 @@ fn serve_miner(mut stream: TcpStream, node: Node, log: Arc<Log>, live: Arc<Live>
     }
     let mut buf: Vec<u8> = Vec::new();
     let mut tmp = [0u8; 8192];
+    let mut receipts = false;
+    let mut sequence = 0u64;
     'read: loop {
         let n = match stream.read(&mut tmp) {
             Ok(0) => break,
@@ -647,6 +665,7 @@ fn serve_miner(mut stream: TcpStream, node: Node, log: Arc<Log>, live: Arc<Live>
                     match msg_type {
                         MSG_HELLO => {
                             if let Ok(h) = Hello::decode(&payload) {
+                                receipts = h.name == frames::RECEIPT_CLIENT;
                                 log.miner_named(&h.name, h.version);
                                 if h.version < frames::PROTOCOL_VERSION {
                                     eprintln!(
@@ -711,7 +730,18 @@ fn serve_miner(mut stream: TcpStream, node: Node, log: Arc<Log>, live: Arc<Live>
                         },
                         MSG_SHARE => {
                             if let Ok(share) = ShareMsg::decode(&payload) {
-                                let _ = node.accept_share(share.id, &share.extranonce, share.time, share.nonce);
+                                let result = node.accept_share(share.id, &share.extranonce, share.time, share.nonce);
+                                if receipts {
+                                    sequence += 1;
+                                    let code = match result {
+                                        Ok(true) => 1,
+                                        Ok(false) => 2,
+                                        Err(_) => 3,
+                                    };
+                                    if send(&writer, &frames::receipt(sequence, code, &share)).is_err() {
+                                        break 'read;
+                                    }
+                                }
                             }
                         }
                         MSG_SUBMIT => {
@@ -725,7 +755,13 @@ fn serve_miner(mut stream: TcpStream, node: Node, log: Arc<Log>, live: Arc<Live>
                                     continue;
                                 }
                             };
-                            match node.accept_submit(sub.id, &sub.extranonce, sub.time, sub.nonce) {
+                            // Optional local policy. Keep the normal sibling handling by default.
+                            let result = if std::env::var("NB_LOCAL_TIP_ONLY").as_deref() == Ok("1") {
+                                node.submit_current_work(sub.id, &sub.extranonce, sub.time, sub.nonce)
+                            } else {
+                                node.accept_submit(sub.id, &sub.extranonce, sub.time, sub.nonce)
+                            };
+                            match result {
                                 Ok(height) => {
                                     let tip = hex(&node.tip_id());
                                     let seconds = live.block_seen();
@@ -775,6 +811,28 @@ mod tests {
     }
 
     #[test]
+    fn a_tcp_only_seed_does_not_hide_a_working_alternate() {
+        let dir = std::env::temp_dir().join(format!("nb-seed-fallback-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let client = Node::open(NodeConfig::new(crate::regtest(), dir.join("client"))).unwrap();
+        let server = Node::open(NodeConfig::new(crate::regtest(), dir.join("server"))).unwrap();
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let first = silent.local_addr().unwrap();
+        let second = server.start_p2p("127.0.0.1:0".parse().unwrap()).unwrap();
+        // The first listener completes TCP but never exchanges protocol messages.
+        assert!(!dial_seed_addresses(&client, &[first], Duration::from_millis(750)), "TCP alone is not ready");
+        assert!(client.is_peer_connected(&first), "the pending session should still exist");
+        assert!(dial_seed_addresses(&client, &[first, second.addr], Duration::from_secs(5)));
+        assert!(client.peer_info().iter().any(|p| p.address == second.addr.to_string() && p.handshake));
+        assert_eq!(client.peer_count(), 2, "do not redial the pending session");
+        client.set_network_active(false);
+        server.set_network_active(false);
+        drop(second);
+        drop((client, server));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_peer_is_host_and_port() {
         for good in ["seed.example.org:3440", "127.0.0.1:3440", "[::1]:3440", "localhost:1"] {
             assert!(is_target(good), "{good}");
@@ -786,7 +844,15 @@ mod tests {
             let port = format!(":{}", net.ports().0);
             for s in net.default_seeds() {
                 assert!(is_target(s), "the default seeds are HOST:PORT: {s}");
-                assert!(s.ends_with(&port), "a default seed uses its network's P2P port: {s}");
+                // v1.1.2 uses two TCP relays with assigned ports. Keep the ordinary
+                // network port check for full nodes, other networks and older builds.
+                let host = s.rsplit_once(':').unwrap().0;
+                let expected = match (net, params::PROTOCOL_VERSION, host) {
+                    (Network::Mainnet, 3, "seed1.neuralblockco.fun") => ":32704",
+                    (Network::Mainnet, 3, "seed2.neuralblockco.fun") => ":49343",
+                    _ => port.as_str(),
+                };
+                assert!(s.ends_with(expected), "expected {host}{expected}, got {s}");
             }
         }
         assert!(Network::Testnet.default_seeds().len() >= 2, "the testnet has default seeds");

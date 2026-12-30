@@ -378,3 +378,70 @@ fn a_miner_on_an_older_protocol_is_refused_and_a_current_one_is_served() {
     drop(node);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tip_only_skips_a_superseded_local_job() {
+    let dir = temp_dir("tip-only-submit");
+    let node = open(&dir);
+    let live = Live::new();
+    let log = Arc::new(Log::new(live.clone(), ColorMode::Never));
+    node.set_miner_lock(demo::MINER_LOCK);
+    let work = node.start_work_service("127.0.0.1:0".parse().unwrap(), log, live).expect("work service");
+    let mut miner = TcpStream::connect(work.addr).expect("miner dials the work service");
+    miner.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut buf = Vec::new();
+    let first = read_job(&mut miner, &mut buf);
+
+    let extra = vec![0xAB; first.extranonce_size as usize];
+    assert_eq!(node.submit_current_work(u64::MAX, &extra, first.time_start, 7), Err(4));
+    assert_eq!(node.submit_current_work(first.id, &extra, first.time_start, 7), Ok(1));
+    assert_eq!(node.submit_current_work(first.id, &extra, first.time_start, 8), Err(3));
+    assert_eq!(node.height(), 1);
+    drop(miner);
+    drop(work);
+    drop(node);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn share_receipts_follow_node_decisions() {
+    use nb_work::frames::*;
+    let dir = temp_dir("receipt-test");
+    let node = open(&dir);
+    let live = Live::new();
+    let log = Arc::new(Log::new(live.clone(), ColorMode::Never));
+    node.set_miner_lock(demo::MINER_LOCK);
+    let work = node.start_work_service("127.0.0.1:0".parse().unwrap(), log, live).unwrap();
+    let mut s = TcpStream::connect(work.addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut buf = vec![];
+    s.write_all(&frame(
+        MSG_HELLO,
+        &Hello { version: PROTOCOL_VERSION, name: RECEIPT_CLIENT.into(), lane: ANY_LANE }.encode(),
+    ))
+    .unwrap();
+    let j = read_job(&mut s, &mut buf);
+    let mut share = Submit { id: j.id, extranonce: vec![1; j.extranonce_size as usize], time: j.time_start, nonce: 17 };
+    let mut seq = 0;
+    let mut verify = |s: &mut TcpStream, buf: &mut Vec<u8>, share: &Submit, code: u8| {
+        seq += 1;
+        s.write_all(&share_frame(share)).unwrap();
+        let (ty, p) = read_frame(s, buf);
+        assert_eq!(ty, MSG_SHARE_RECEIPT);
+        assert_eq!(p, receipt(seq, code, share)[5..], "sequence {seq}");
+    };
+    verify(&mut s, &mut buf, &share, 1);
+    verify(&mut s, &mut buf, &share, 2);
+    share.id = u64::MAX;
+    verify(&mut s, &mut buf, &share, 3);
+    share.id = j.id;
+    share.nonce += 1;
+    verify(&mut s, &mut buf, &share, 1);
+    s.write_all(&share.encode()).unwrap();
+    read_job(&mut s, &mut buf);
+    assert!(read_result(&mut s, &mut buf).accepted);
+    drop(s);
+    drop(work);
+    drop(node);
+    let _ = fs::remove_dir_all(&dir);
+}

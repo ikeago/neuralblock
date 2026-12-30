@@ -199,6 +199,10 @@ fn run(args: &[String]) -> i32 {
             let attempts = stats.attempts.load(Ordering::Relaxed);
             let now = Instant::now();
             let rate = (attempts - last_attempts) as f64 / now.duration_since(last).as_secs_f64();
+            let progress = stats.startup_status();
+            if !progress.is_empty() {
+                println!("  {progress}");
+            }
             println!(
                 "{:>5}s  {:>8.2} attempts/s  shares {}  blocks {} (accepted {}, rejected {})",
                 started.elapsed().as_secs(),

@@ -32,6 +32,16 @@ pub const MSG_SET_SHARE_TARGET: u8 = 3;
 pub const MSG_SUBMIT: u8 = 4;
 pub const MSG_RESULT: u8 = 5;
 pub const MSG_SHARE: u8 = 6;
+/// Explicit solo opt-in. Pool logins and legacy clients are never modified.
+pub const RECEIPT_CLIENT: &str = "nb-miner-gpu/solo-receipts-v1";
+pub const MSG_SHARE_RECEIPT: u8 = 33;
+/// Connection-local LE64 sequence, decision (1 new, 2 not retained, 3 rejected), original ShareMsg.
+pub fn receipt(seq: u64, decision: u8, share: &ShareMsg) -> Vec<u8> {
+    let mut p = seq.to_le_bytes().to_vec();
+    p.push(decision);
+    p.extend(share.payload());
+    frame(MSG_SHARE_RECEIPT, &p)
+}
 /// The model channel: the weights a job's attempts use, sent once per `weights_id` and session.
 pub const MSG_MODEL_BEGIN: u8 = 7;
 pub const MSG_MODEL_CHUNK: u8 = 8;
@@ -145,6 +155,7 @@ pub fn parse_frame(buf: &[u8]) -> Result<FrameOut<'_>, FrameError> {
             | MSG_NEED
             | MSG_DELTA_BEGIN..=MSG_DELTA_END
             | crate::verify::MSG_VERIFY_OK..=crate::verify::MSG_VERIFY_READY
+            | MSG_SHARE_RECEIPT
             | MSG_MODEL_ZCHUNK
     ) {
         return Err(FrameError::BadType(msg_type));
@@ -507,7 +518,7 @@ pub fn set_share_target(target: &[u8; 32]) -> Vec<u8> {
     frame(MSG_SET_SHARE_TARGET, target)
 }
 
-/// A share found by a miner on a job (same fields as `Submit`). The node does not answer.
+/// A share found by a miner on a job (same fields as `Submit`). Only RECEIPT_CLIENT receives a decision.
 pub type ShareMsg = Submit;
 
 /// Encodes a share frame.
@@ -871,7 +882,8 @@ impl BindAssembler {
         if p != self.root || self.next != self.n {
             return Err(FrameError::BadShape("bound sum incomplete".into()));
         }
-        let sum = BoundSum::from_entries(self.n, &std::mem::take(&mut self.entries)).map_err(FrameError::BadShape)?;
+        let sum =
+            BoundSum::from_owned_entries(self.n, std::mem::take(&mut self.entries)).map_err(FrameError::BadShape)?;
         if sum.root() != self.root {
             return Err(FrameError::BadShape("bound sum does not match its root".into()));
         }

@@ -40,7 +40,8 @@ fn blocks_from_the_device_are_accepted_rechecked_and_audited() {
     network.p2p_port = 0;
     network.work_port = 0;
     network.rpc_port = 0;
-    let node = Node::open(NodeConfig { network, data_dir: dir.clone(), verify_pow: true }).expect("node");
+    let node =
+        Node::open(NodeConfig { network, data_dir: dir.clone(), verify_pow: true, ledger: false }).expect("node");
     let live = Live::new();
     let log = Arc::new(Log::new(live.clone(), ColorMode::Never));
     node.set_miner_lock(demo::MINER_LOCK);
@@ -77,7 +78,7 @@ fn blocks_from_the_device_are_accepted_rechecked_and_audited() {
 #[ignore = "slow in the emulation: run with --include-ignored"]
 fn device_zero_passes_its_selftest() {
     let info = devices().into_iter().next().expect("a device");
-    let (device, line) = prepare(&info, &Config::default()).unwrap_or_else(|e| panic!("{e}"));
+    let (device, line) = prepare(&info, &Config::default(), true).unwrap_or_else(|e| panic!("{e}"));
     assert!(line.contains("self-test passed"), "{line}");
     assert!(device.in_service());
 }

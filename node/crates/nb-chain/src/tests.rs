@@ -140,7 +140,7 @@ fn share_list_rules() {
     let (b2, extra2) = demo::mine(&s, 0, vec![], vec![], 600, 10);
     s.connect_block(&b2).unwrap();
     let ordered = s.valid_shares(extra2.clone());
-    assert_eq!(ordered.len(), s.params.max_listed(false)); // 8 of 10: the cap, 2 R
+    assert_eq!(ordered.len(), s.params.max_listed(false, 0)); // 8 of 10: the cap, 2 R
     let with = |s: &ChainState, list: Vec<ShareRecord>| {
         let (b, _) = demo::mine(s, 0, vec![], list, 600, 0);
         b
@@ -624,4 +624,56 @@ fn a_stack_at_height_triggers_the_stack_event_there() {
     grow_chain(&mut s, 1, 0);
     assert!(s.tip_state().stacked, "stacked at block 35, so block 36 is mined on the stacked model");
     assert_eq!(s.tip_state().model.profile().tensors().len(), s.params.profiles_stacked[0].tensors().len());
+}
+
+#[test]
+fn recent_parent_pair_matches_cold_replay() {
+    let mut chain = state(false);
+    chain.params.checkpoint_every = 6;
+    let blocks = grow_chain(&mut chain, 6, 2);
+    let mut reference = state(false);
+    reference.params.checkpoint_every = 6;
+    for b in &blocks[..5] {
+        reference.connect_block(b).unwrap();
+    }
+    let kept = matches!(chain.states_at_plan(5).unwrap(), crate::state::StatesAt::Kept(_, _));
+    let (p, pp) = chain.states_at(5).unwrap();
+    assert_eq!(kept, std::env::var("NB_KEEP_GRANDPARENT").as_deref() == Ok("1"));
+    assert_eq!(p.model_root, reference.tip_state().model_root);
+    assert_eq!(pp.model_root, reference.state_at(4).unwrap().model_root);
+    assert_eq!(p.bind_next.root, reference.tip_state().bind_next.root);
+    assert!(chain.state_at(3).is_none());
+    let original = chain.chain_work();
+    chain.rewind_to(5).unwrap();
+    chain.connect_block(&blocks[5]).unwrap();
+    assert_eq!(chain.chain_work(), original);
+    assert_eq!(chain.tip_id(), blocks[5].id());
+}
+
+#[test]
+fn prepared_reorg_matches_full_replay_and_rejects_stale_seed() {
+    let mut main = state(false);
+    main.params.checkpoint_every = 2;
+    let common = grow_chain(&mut main, 8, 2);
+    let mut fork = state(false);
+    fork.connect_block(&common[0]).unwrap();
+    let mut branch = Vec::new();
+    let mut verified = Vec::new();
+    for _ in 0..8 {
+        let (b, _) = demo::mine(&fork, 0, vec![], vec![], 601, 0);
+        let before = fork.chain_work();
+        fork.connect_block(&b).unwrap();
+        verified.push(Some((fork.tip_state(), fork.chain_work() - before)));
+        branch.push(b);
+    }
+    let (p, pp) = main.states_at(1).unwrap();
+    let old = main.tip_id();
+    assert!(main.reorg_prepared(1, &branch, &verified, Some((old, p.clone(), pp.clone()))).is_err());
+    assert_eq!(main.tip_id(), old);
+    let key = main.id_at(1);
+    main.reorg_prepared(1, &branch, &verified, Some((key, p, pp))).unwrap();
+    assert_eq!(main.tip_id(), fork.tip_id());
+    assert_eq!(main.tip_state().model_root, fork.tip_state().model_root);
+    assert_eq!(main.chain_work(), fork.chain_work());
+    assert_eq!(main.state_at(8).unwrap().model_root, fork.state_at(8).unwrap().model_root);
 }

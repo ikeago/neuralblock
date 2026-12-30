@@ -74,9 +74,28 @@ pub struct Stats {
     pub accepted: AtomicU64,
     pub rejected: AtomicU64,
     pub jobs: AtomicU64,
+    startup: Mutex<&'static str>,
+    received: AtomicU64,
 }
 
 impl Stats {
+    fn phase(&self, label: &'static str) {
+        if self.jobs.load(Ordering::Relaxed) == 0 {
+            *self.startup.lock().expect("startup") = label;
+        }
+    }
+
+    /// Human-readable first-job progress. Count payload bytes, including retries.
+    pub fn startup_status(&self) -> String {
+        if self.jobs.load(Ordering::Relaxed) != 0 {
+            return String::new();
+        }
+        let label = *self.startup.lock().expect("startup");
+        let label = if label.is_empty() { "waiting for work" } else { label };
+        let bytes = self.received.load(Ordering::Relaxed);
+        if bytes == 0 { label.to_owned() } else { format!("{label} ({:.1} MiB received)", bytes as f64 / 1048576.0) }
+    }
+
     /// What a miner prints when the connection ends. Ended before the first job: a node without `--miner-lock`, a
     /// pool restarting, or a model download that failed (the trace says which).
     pub fn disconnect_message(&self) -> &'static str {
@@ -473,6 +492,16 @@ fn read_frames(mut stream: TcpStream, shared: &Shared, datasets: &Datasets) {
                 Ok(FrameOut::Message { msg_type, payload, consumed }) => {
                     match msg_type {
                         t if ModelChannel::carries(t) => {
+                            if shared.stats.jobs.load(Ordering::Relaxed) == 0 {
+                                shared.stats.received.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                                match t {
+                                    MSG_MODEL_BEGIN => shared.stats.phase("receiving weights"),
+                                    MSG_BIND_BEGIN => shared.stats.phase("receiving bound sum"),
+                                    MSG_DELTA_BEGIN => shared.stats.phase("receiving model update"),
+                                    MSG_MODEL_END | MSG_DELTA_END | MSG_BIND_END => shared.stats.phase("checking data"),
+                                    _ => {}
+                                }
+                            }
                             // New weights mean the tip moved: the current job's parent is no longer the tip, so a
                             // block found on it could only be a side block. It goes on share-only now (its attempts
                             // are shares of the next block's round), not when the transfer ends.
@@ -490,13 +519,18 @@ fn read_frames(mut stream: TcpStream, shared: &Shared, datasets: &Datasets) {
                                         trace_work(&format!("model {}.. stepped by its coded update", short_id(&id)));
                                     }
                                     needed.retain(|x| *x != id);
+                                    shared.stats.phase("weights ready, waiting for job data");
                                 }
-                                Ok(Taken::Sum(root)) => needed.retain(|x| *x != root),
+                                Ok(Taken::Sum(root)) => {
+                                    needed.retain(|x| *x != root);
+                                    shared.stats.phase("bound sum ready, waiting for job data");
+                                }
                                 Ok(Taken::DeltaUnusable { to, why }) => {
                                     trace_work(&format!(
                                         "coded update to {}.. not applied ({why}): asking for the whole model",
                                         short_id(&to)
                                     ));
+                                    shared.stats.phase("update failed, requested weights");
                                     needed.push(to);
                                     send(shared, &frames::ref_frame(MSG_NEED, SEED_MODEL, &to));
                                 }
@@ -522,7 +556,12 @@ fn read_frames(mut stream: TcpStream, shared: &Shared, datasets: &Datasets) {
                                 channel.sum(&s.id).is_some()
                             };
                             if !have {
-                                match download(&s) {
+                                shared.stats.phase(if s.kind == SEED_MODEL {
+                                    "downloading weights"
+                                } else {
+                                    "downloading bound sum"
+                                });
+                                match download(&s, &shared.stats) {
                                     Ok(Got::Model(id, model)) => {
                                         trace_work(&format!(
                                             "downloaded model {}.. ({} parts)",
@@ -530,6 +569,7 @@ fn read_frames(mut stream: TcpStream, shared: &Shared, datasets: &Datasets) {
                                             s.urls.len()
                                         ));
                                         channel.add_model(id, Arc::new(model));
+                                        shared.stats.phase("download checked, waiting for job data");
                                     }
                                     Ok(Got::Sum(root, sum)) => {
                                         trace_work(&format!(
@@ -538,9 +578,11 @@ fn read_frames(mut stream: TcpStream, shared: &Shared, datasets: &Datasets) {
                                             s.urls.len()
                                         ));
                                         channel.add_sum(root, Arc::new(sum));
+                                        shared.stats.phase("download checked, waiting for job data");
                                     }
                                     Err(e) => {
                                         trace_work(&format!("download failed ({e}): asking the pool for the frames"));
+                                        shared.stats.phase("download failed, requested direct transfer");
                                         needed.push(s.id);
                                         send(shared, &frames::ref_frame(MSG_NEED, s.kind, &s.id));
                                     }
@@ -548,6 +590,7 @@ fn read_frames(mut stream: TcpStream, shared: &Shared, datasets: &Datasets) {
                             }
                         }
                         MSG_STOP => {
+                            shared.stats.phase("work paused by server");
                             trace_work("stop received");
                             retire(shared);
                             // The node's tip changed outside the usual order (invalidateblock cut the chain back to the
@@ -584,7 +627,20 @@ fn read_frames(mut stream: TcpStream, shared: &Shared, datasets: &Datasets) {
                                     ));
                                     return;
                                 }
-                                (Some(_), Some(_), None) => *shared.current.lock().expect("current job") = None,
+                                (Some(_), Some(_), None) => {
+                                    let reason = if datasets.contains_key(&job.dataset_id) {
+                                        "lane tokens incompatible with model"
+                                    } else {
+                                        "missing training lane file"
+                                    };
+                                    shared.stats.phase(reason);
+                                    eprintln!(
+                                        "skipping job {} ({reason}, dataset {}..)",
+                                        job.id,
+                                        short_id(&job.dataset_id)
+                                    );
+                                    *shared.current.lock().expect("current job") = None;
+                                }
                             }
                         }
                         nb_work::verify::MSG_VCALL => {
@@ -769,7 +825,7 @@ const FILE_MAX: usize = 4 << 30;
 /// refused, never mined on. A part fails only when no data comes for `STALL` (however long a slow link takes for the
 /// whole part: a total limit of 120 s per part made a 254 MB model impossible to fetch below about 17 Mbit/s, and the
 /// miner then never started), and each part is tried `PART_TRIES` times.
-fn download(s: &Seeds) -> Result<Got, String> {
+fn download(s: &Seeds, stats: &Stats) -> Result<Got, String> {
     if s.urls.is_empty() {
         return Err("no URL".into());
     }
@@ -791,7 +847,7 @@ fn download(s: &Seeds) -> Result<Got, String> {
                     if i >= n {
                         return;
                     }
-                    let r = fetch_part(&agent, &urls[i], i, n);
+                    let r = fetch_part(&agent, &urls[i], i, n, stats);
                     *slots[i].lock().expect("download slot") = Some(r);
                 }
             });
@@ -801,13 +857,18 @@ fn download(s: &Seeds) -> Result<Got, String> {
         .into_iter()
         .map(|m| m.into_inner().expect("download slot").unwrap_or_else(|| Err("a part was not fetched".into())))
         .collect();
+    stats.phase("checking download");
     let mut raw: Vec<u8> = Vec::new();
     for (url, part) in s.urls.iter().zip(parts) {
         let part = part?;
         if part.len() as u64 > PART_MAX || raw.len() + part.len() > FILE_MAX {
             return Err(format!("{url}: larger than a part may be"));
         }
-        raw.extend_from_slice(&part);
+        if raw.is_empty() {
+            raw = part;
+        } else {
+            raw.extend_from_slice(&part);
+        }
     }
     assemble(&raw, s.kind, &s.id)
 }
@@ -822,7 +883,7 @@ const PARALLEL_PARTS: usize = 4;
 
 /// Part `i` of `n` at `url`: `PART_TRIES` tries, each after the first resuming where the last one stopped (an HTTP range
 /// request; a server that answers with the whole part again replaces what was kept). At most `PART_MAX` bytes.
-fn fetch_part(agent: &ureq::Agent, url: &str, i: usize, n: usize) -> Result<Vec<u8>, String> {
+fn fetch_part(agent: &ureq::Agent, url: &str, i: usize, n: usize, stats: &Stats) -> Result<Vec<u8>, String> {
     let mut part: Vec<u8> = Vec::new();
     let mut last = String::new();
     for attempt in 1..=PART_TRIES {
@@ -835,7 +896,20 @@ fn fetch_part(agent: &ureq::Agent, url: &str, i: usize, n: usize) -> Result<Vec<
                     part.clear();
                 }
                 let room = PART_MAX + 1 - part.len() as u64;
-                match resp.into_reader().take(room).read_to_end(&mut part) {
+                let mut reader = resp.into_reader().take(room);
+                let mut chunk = [0u8; 16384];
+                let result = loop {
+                    match reader.read(&mut chunk) {
+                        Ok(0) => break Ok(()),
+                        Ok(len) => {
+                            part.extend_from_slice(&chunk[..len]);
+                            stats.received.fetch_add(len as u64, Ordering::Relaxed);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => break Err(e),
+                    }
+                };
+                match result {
                     Ok(_) => return Ok(part),
                     Err(e) => {
                         trace_work(&format!(
@@ -977,6 +1051,96 @@ fn work_reference(session: &Session) {
 mod download_tests {
     use super::*;
 
+    #[test]
+    fn first_job_progress_ends_on_install() {
+        let stats = Stats::default();
+        assert_eq!(stats.startup_status(), "waiting for work");
+        stats.phase("downloading weights");
+        stats.received.fetch_add(1048576, Ordering::Relaxed);
+        assert_eq!(stats.startup_status(), "downloading weights (1.0 MiB received)");
+        stats.jobs.store(1, Ordering::Relaxed);
+        assert!(stats.startup_status().is_empty());
+    }
+
+    #[test]
+    fn first_job_reports_fallback_frames_and_stop() {
+        let (parts, id) = model_parts(1);
+        let profile = nb_pow::neuralhash::Profile::parse(nb_chain::demo::PROFILE_R).unwrap();
+        let lane = Arc::new(Dataset::test(&profile, 16));
+        let dataset_id = lane.id();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let miner = start_with(
+            server.local_addr().unwrap(),
+            "progress-test",
+            nb_work::ANY_LANE,
+            datasets(vec![lane]),
+            |_| vec![],
+        )
+        .unwrap();
+        let (mut writer, _) = server.accept().unwrap();
+        let wait = |label: &str| {
+            let start = Instant::now();
+            while !miner.stats().startup_status().starts_with(label) {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "wanted {label}, got {}",
+                    miner.stats().startup_status()
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait("waiting for work");
+        let seed = Seeds { kind: SEED_MODEL, id, urls: vec!["unsupported://fixture".into()] };
+        writer.write_all(&seed.encode()).unwrap();
+        wait("download failed");
+        let raw = &parts[0];
+        let FrameOut::Message { consumed, .. } = frames::parse_frame(raw).unwrap() else { panic!("fixture") };
+        writer.write_all(&raw[..consumed]).unwrap();
+        wait("receiving weights");
+        writer.write_all(&raw[consumed..]).unwrap();
+        wait("weights ready");
+        assert!(miner.stats().received.load(Ordering::Relaxed) > 0);
+        writer.write_all(&frames::frame(MSG_STOP, &[])).unwrap();
+        wait("work paused");
+        let mut job = Job {
+            id: 1,
+            clean: true,
+            version: 1,
+            parent: [0; 32],
+            time_start: 1,
+            time_window: 60,
+            lane: 0,
+            aflags: 0,
+            bits: 0,
+            target: [0; 32],
+            share_target: [0; 32],
+            coinbase_prefix: vec![],
+            coinbase_suffix: vec![],
+            extranonce_size: 4,
+            branch: vec![],
+            tx_count: 1,
+            share_root: [0; 32],
+            height: 1,
+            expiry: u64::MAX,
+            weights_id: id,
+            dataset_id: [0; 32],
+            bind_root: [0; 32],
+        };
+        writer.write_all(&job.encode()).unwrap();
+        wait("missing training lane file");
+        assert_eq!(miner.stats().jobs.load(Ordering::Relaxed), 0);
+        job.id += 1;
+        job.dataset_id = dataset_id;
+        writer.write_all(&job.encode()).unwrap();
+        let start = Instant::now();
+        while miner.stats().jobs.load(Ordering::Relaxed) == 0 {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(miner.stats().startup_status().is_empty());
+        miner.stop();
+    }
+
     // A downloaded file is used only when it is exactly the announced model: a tampered byte, another id, or trailing
     // data is refused (the miner then asks the pool for the frames).
     #[test]
@@ -1100,21 +1264,23 @@ mod download_tests {
         for mode in [Serve::Plain, Serve::CutThenResume, Serve::CutThenWhole] {
             let (base, peak) = server(parts.clone(), mode);
             let seeds = Seeds { kind: SEED_MODEL, id, urls: (0..n).map(|i| format!("{base}/{i}")).collect() };
-            let got = download(&seeds).expect("the model despite cut parts");
+            let stats = Stats::default();
+            let got = download(&seeds, &stats).expect("the model despite cut parts");
+            assert!(stats.received.load(Ordering::Relaxed) >= parts.iter().map(|p| p.len() as u64).sum::<u64>());
             assert!(matches!(got, Got::Model(i, _) if i == id));
             assert!(peak.load(Ordering::SeqCst) as usize <= PARALLEL_PARTS, "at most {PARALLEL_PARTS} parts at once");
         }
         // A part refused on every try: the download fails (no partial or wrong model is used).
         let (base, _) = server(parts.clone(), Serve::RefusePart1);
         let seeds = Seeds { kind: SEED_MODEL, id, urls: (0..n).map(|i| format!("{base}/{i}")).collect() };
-        assert!(download(&seeds).is_err());
+        assert!(download(&seeds, &Stats::default()).is_err());
         // The parts in the wrong order (a CDN serving stale parts of another layout): refused.
         let (base, _) = server(parts.iter().rev().cloned().collect(), Serve::Plain);
         let seeds = Seeds { kind: SEED_MODEL, id, urls: (0..n).map(|i| format!("{base}/{i}")).collect() };
-        assert!(download(&seeds).is_err(), "pieces that do not fit are refused");
+        assert!(download(&seeds, &Stats::default()).is_err(), "pieces that do not fit are refused");
         // Another file's id: refused.
         let (base, _) = server(parts.clone(), Serve::Plain);
         let seeds = Seeds { kind: SEED_MODEL, id: [7; 32], urls: (0..n).map(|i| format!("{base}/{i}")).collect() };
-        assert!(download(&seeds).is_err());
+        assert!(download(&seeds, &Stats::default()).is_err());
     }
 }

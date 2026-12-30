@@ -215,6 +215,23 @@ fn bound_sum_proofs() {
     }
     let copy = BoundSum::from_entries(b.leaves(), b.entries()).unwrap();
     assert_eq!(copy.root(), root);
+    let owned = b.entries().to_vec();
+    let ptr = owned.as_ptr();
+    let downloaded = BoundSum::from_owned_entries(b.leaves(), owned).unwrap();
+    let shared = downloaded.clone();
+    drop(downloaded);
+    assert_eq!(shared.entries().as_ptr(), ptr);
+    assert_eq!(shared.root(), root);
+    assert_eq!(shared.proof(0), b.proof(0));
+    assert_eq!(b.clone().entries().as_ptr(), b.entries().as_ptr());
+    assert!(BoundSum::from_owned_entries(u64::MAX, vec![]).is_err());
+    assert!(BoundSum::from_owned_entries(1, vec![0]).is_err());
+    assert_eq!(BoundSum::from_owned_entries(0, vec![]).unwrap().root(), [0; 32]);
+    let full = s.attempt_bound_fast(&ds, &[1; 32], 0, 2, &b);
+    let slim = s.weights_only().attempt_bound_fast(&ds, &[1; 32], 0, 2, &shared);
+    assert_eq!(full.ticket(), slim.ticket());
+    assert_eq!(full.digest(), slim.digest());
+    assert_eq!(full.hmax(), slim.hmax());
     // A bound attempt differs from an unbound one, and level 2 from level 1.
     let (a0, a1, a2) = (
         s.attempt(&ds, &[1; 32], 0),

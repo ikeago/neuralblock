@@ -491,7 +491,17 @@ impl ChainState {
     /// The newest checkpoint file at or below `height` that belongs to this chain (its block id is the best chain's
     /// at its height; a ledger node also checks its commitments), or `None`.
     pub(super) fn checkpoint_from_disk(&self, height: u32) -> Option<(u32, Arc<BlockState>, Arc<BlockState>)> {
-        let dir = self.checkpoint_dir.as_ref()?;
+        Self::load_for_branch(self.checkpoint_dir.as_deref(), &self.params, &self.chain_id, &self.blocks, height)
+    }
+
+    pub(super) fn load_for_branch(
+        dir: Option<&std::path::Path>,
+        params: &crate::params::ChainParams,
+        chain_id: &[u8; 32],
+        blocks: &[crate::block::Block],
+        height: u32,
+    ) -> Option<(u32, Arc<BlockState>, Arc<BlockState>)> {
+        let dir = dir?;
         let mut heights: Vec<u32> = std::fs::read_dir(dir)
             .ok()?
             .flatten()
@@ -504,13 +514,11 @@ impl ChainState {
                 continue;
             };
             let mut input = std::io::BufReader::new(f);
-            match read_checkpoint(&mut input, &self.params, &self.chain_id) {
-                Ok((h2, id, mut st, mut sp)) if h2 == h && id == self.id_at(h) => {
-                    st.times = times_at(&self.blocks, h);
-                    sp.times = times_at(&self.blocks, h.saturating_sub(1));
-                    if self.params.ledger.is_some()
-                        && check_ledger_checkpoint(&self.params, &self.blocks, h, &st, &sp).is_err()
-                    {
+            match read_checkpoint(&mut input, params, chain_id) {
+                Ok((h2, id, mut st, mut sp)) if h2 == h && id == blocks[h as usize].id() => {
+                    st.times = times_at(blocks, h);
+                    sp.times = times_at(blocks, h.saturating_sub(1));
+                    if params.ledger.is_some() && check_ledger_checkpoint(params, blocks, h, &st, &sp).is_err() {
                         continue;
                     }
                     return Some((h, Arc::new(st), Arc::new(sp)));
@@ -548,6 +556,39 @@ impl ChainState {
             totals: [self.unspent_total, self.coinbase_total, self.fees_total],
             undos: self.undos.clone(),
             checkpoints: self.checkpoints.iter().cloned().collect(),
+        })
+    }
+
+    /// A snapshot at the current tip even when the tip is not a checkpoint height (save-on-shutdown, 2026-12-27): the
+    /// tip's state is included as the newest checkpoint, so the next start loads it directly and replays nothing
+    /// (`open_state`'s `connect_from` has no blocks to re-check). Only the newest `CHECKPOINTS_KEPT` checkpoints are
+    /// kept, matching `read_snapshot`'s cap; deeper history stays in the spilled checkpoint files and the undos. Used
+    /// for a clean stop only; `snapshot` (checkpoint-aligned) still backs the periodic snapshots, and the write
+    /// rotates the previous checkpoint snapshot to `state.prev.dat`, which stays the fallback if this one does not load.
+    pub fn snapshot_tip(&self) -> Result<Snapshot, String> {
+        // Already a checkpoint-aligned tip: the ordinary snapshot.
+        if self.at_checkpoint() && self.checkpoints.back().is_some_and(|(h, _, _)| *h == self.height()) {
+            return self.snapshot();
+        }
+        let h = self.height();
+        let tip = self.tip_state();
+        let parent = if h >= 1 {
+            self.state_at(h - 1).ok_or("snapshot_tip: the parent state is not kept")?
+        } else {
+            tip.clone()
+        };
+        let mut cps: Vec<(u32, Arc<BlockState>, Arc<BlockState>)> = self.checkpoints.iter().cloned().collect();
+        cps.push((h, tip, parent));
+        let start = cps.len().saturating_sub(super::CHECKPOINTS_KEPT);
+        Ok(Snapshot {
+            chain_id: self.chain_id,
+            height: h,
+            tip_id: self.tip_id(),
+            works: self.works.clone(),
+            utxos: self.utxos.map().iter().map(|(o, u)| (*o, u.clone())).collect(),
+            totals: [self.unspent_total, self.coinbase_total, self.fees_total],
+            undos: self.undos.clone(),
+            checkpoints: cps[start..].to_vec(),
         })
     }
     /// The height a snapshot names, from its first bytes (to choose the blocks to pass to `read_snapshot`).

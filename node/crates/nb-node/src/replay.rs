@@ -56,6 +56,10 @@ pub struct ShareVerdict {
 pub struct ReplayStats {
     /// Attempts evaluated for relayed and miner records.
     pub relay_attempts: u64,
+    pub queue_drops: u64,
+    pub wrong_round: u64,
+    pub parent_recovered: u64,
+    pub backfill_queued: u64,
     /// Attempts evaluated for blocks (their own and every listed share: the list's gradient sum).
     pub block_attempts: u64,
     /// Listed shares that had a cached verdict when their block arrived.
@@ -84,6 +88,7 @@ pub struct ReplayBook {
     /// Blocks with at most `U` unseen shares being verified, per parent.
     light: HashMap<[u8; 32], usize>,
     pub stats: ReplayStats,
+    pub(crate) fills: VecDeque<Instant>,
 }
 
 impl ReplayBook {
@@ -305,7 +310,7 @@ impl Node {
         let shares: Vec<_> = sample.iter().map(|(i, _, _)| block.shares[*i]).collect();
         std::thread::spawn(move || {
             let params = &node.network.chain;
-            let ratio = params.share_ratio(st_pp.stacked);
+            let ratio = params.share_ratio(st_pp.stacked, height - 1);
             let (mut checked, mut bad) = (0u64, 0u64);
             for ((_, key, v), r) in sample.iter().zip(&shares) {
                 let lane = r.lane as usize;
@@ -357,6 +362,10 @@ impl Node {
             [
                 ("dutypermille", n(book.duty_permille())),
                 ("relayattempts", n(s.relay_attempts)),
+                ("sharequeuedrops", n(s.queue_drops)),
+                ("sharewronground", n(s.wrong_round)),
+                ("shareparentrecovered", n(s.parent_recovered)),
+                ("sharebackfillqueued", n(s.backfill_queued)),
                 ("blockattempts", n(s.block_attempts)),
                 ("listed", n(s.listed)),
                 ("cachehits", n(s.cache_hits)),

@@ -2783,6 +2783,9 @@ extern "C" int64_t nbg_sum_read(nbg_ctx *c, int64_t *const *out, uint8_t *touche
     g_nb_err = 0;
     dsync();
     const nh_profile *p = c->p;
+    // Reuse at most 1 MiB of host scratch per read, even for a large embedding.
+    constexpr size_t tile = 1024 * 1024 / sizeof(int);
+    std::vector<int> scratch;
     for (int ti = 0; ti < p->ntensors; ti++) {
         const int t = c->s_touched[ti] && c->S[ti];
         if (touched) touched[ti] = (uint8_t)t;
@@ -2791,9 +2794,14 @@ extern "C" int64_t nbg_sum_read(nbg_ctx *c, int64_t *const *out, uint8_t *touche
         if (c->s64) {
             d2h(out[ti], c->S[ti], sizeof(int64_t) * ne);
         } else {
-            std::vector<int> v(ne);
-            d2h(v.data(), c->S[ti], sizeof(int) * ne);
-            for (size_t i = 0; i < ne; i++) out[ti][i] = v[i];
+            const int *src = static_cast<const int *>(c->S[ti]);
+            if (scratch.empty()) scratch.resize(tile);
+            for (size_t off = 0; off < ne; off += tile) {
+                const size_t count = ne - off < tile ? ne - off : tile;
+                d2h(scratch.data(), src + off, sizeof(int) * count);
+                if (g_nb_err) return -1;
+                for (size_t i = 0; i < count; i++) out[ti][off + i] = scratch[i];
+            }
         }
     }
     if (hmax) *hmax = c->s_hmax;
