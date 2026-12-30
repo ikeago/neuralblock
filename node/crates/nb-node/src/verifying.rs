@@ -21,6 +21,16 @@ pub(crate) struct Claim<'a> {
 }
 
 impl Verifying {
+    /// Wait only for a known in-flight parent on another check worker.
+    /// A timeout, duplicate claim or failed verification grants no trust.
+    pub(crate) fn wait_parent(&self, parent: &[u8; 32], limit: std::time::Duration) -> bool {
+        let ids = self.ids.lock().unwrap_or_else(|e| e.into_inner());
+
+        let (ids, _) =
+            self.released.wait_timeout_while(ids, limit, |set| set.contains(parent)).unwrap_or_else(|e| e.into_inner());
+        !ids.contains(parent)
+    }
+
     /// Waits until no other thread holds `id`, then holds it for the caller.
     pub(crate) fn claim(&self, id: [u8; 32]) -> Claim<'_> {
         let mut ids = self.ids.lock().unwrap_or_else(|e| e.into_inner());
@@ -71,4 +81,21 @@ mod tests {
         drop(other);
         assert!(set.ids.lock().unwrap().is_empty());
     }
+}
+
+#[test]
+fn parent_wait_only_tracks_the_requested_check() {
+    use std::time::Duration;
+    let v = Verifying::default();
+    let a = v.claim([1; 32]);
+    let _other = v.claim([2; 32]);
+    assert!(v.wait_parent(&[3; 32], Duration::ZERO));
+    assert!(!v.wait_parent(&[1; 32], Duration::from_millis(1)));
+    std::thread::scope(|s| {
+        let waiter = s.spawn(|| v.wait_parent(&[1; 32], Duration::from_secs(5)));
+
+        drop(a);
+        assert!(waiter.join().unwrap());
+    });
+    assert!(!v.wait_parent(&[2; 32], Duration::ZERO));
 }
